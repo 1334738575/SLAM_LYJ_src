@@ -1,4 +1,6 @@
 #include "processorWithMeshCom.h"
+#include <exception>
+#include <stdexcept>
 #include <common/Timer.h>
 #include <common/FlannSearch.h> 
 
@@ -349,7 +351,8 @@ void ProcessorWithMeshCom::process(COMMON_LYJ::BaseTriMesh& _btm, std::vector<CO
 	if (opt_.threadNum == -1)
 		threadNum_ = std::thread::hardware_concurrency() - 2;
 
-	extract();
+	if (!extract())
+		return;
 	generatePairs();
 	match();
 	dump2D("D:/tmp");
@@ -366,6 +369,83 @@ void ProcessorWithMeshCom::process(COMMON_LYJ::BaseTriMesh& _btm, std::vector<CO
 	}
 }
 
+// Worker exceptions must be reported on the calling thread after the pool has joined.
+template <typename Task>
+static void runProjectionTasks(int threads, int count, const Task& task)
+{
+	std::vector<std::exception_ptr> errors(threads);
+	COMMON_LYJ::ThreadPool pool(threads);
+	pool.processWithId([&](uint64_t begin, uint64_t end, uint32_t id) {
+		try
+		{
+			task(begin, end, id);
+		}
+		catch (...)
+		{
+			errors[id] = std::current_exception();
+		}
+	}, 0, count);
+	for (const auto& error : errors)
+		if (error)
+			std::rethrow_exception(error);
+}
+
+void ProcessorWithMeshCom::projectFrame(ExtractDataCom& frame, ProBufferCom& buffer, uint32_t worker, bool debug)
+{
+	Eigen::Matrix<float, 3, 4> Tcw;
+	frame.Tcw.getMatrix34f(Tcw);
+	buffer.pixels.resize(frame.kps.size());
+	buffer.samples.resize(frame.kps.size());
+	for (size_t i = 0; i < frame.kps.size(); ++i)
+	{
+		const auto& p = frame.kps[i].pt;
+		buffer.pixels[i] = make_int2(static_cast<int>(p.x), static_cast<int>(p.y));
+	}
+
+	const size_t slot = worker % proCaches_.size();
+	{
+		std::lock_guard<std::mutex> lock(projectionLocks_[slot]);
+		if (debug)
+		{
+			const int width = cam_.wide();
+			const int height = cam_.height();
+			buffer.depthsM.create(height, width, CV_32FC1);
+			buffer.fIds.resize(static_cast<size_t>(width) * height);
+			CUDA_LYJ::project(proHandle_, proCaches_[slot], Tcw.data(), buffer.depthsM.ptr<float>(),
+				buffer.fIds.data(), nullptr, nullptr, buffer.minD, buffer.maxD, buffer.csTh, buffer.detDTh);
+			for (size_t i = 0; i < buffer.pixels.size(); ++i)
+			{
+				const int2 p = buffer.pixels[i];
+				if (p.x < 0 || p.y < 0 || p.x >= width || p.y >= height)
+				{
+					buffer.samples[i].depth = FLT_MAX;
+					buffer.samples[i].fid = UINT32_MAX;
+					continue;
+				}
+				buffer.samples[i].depth = buffer.depthsM.at<float>(p.y, p.x);
+				buffer.samples[i].fid = buffer.fIds[p.y * width + p.x];
+			}
+		}
+		else
+		{
+			CUDA_LYJ::projectKeypoints(proHandle_, proCaches_[slot], Tcw.data(), buffer.pixels.data(),
+				static_cast<unsigned int>(buffer.pixels.size()), buffer.samples.data(), buffer.minD, buffer.maxD, buffer.csTh);
+		}
+	}
+
+	frame.P3Ds.assign(frame.kps.size(), Eigen::Vector3f(0, 0, 0));
+	frame.fIds.assign(frame.kps.size(), -1);
+	for (size_t i = 0; i < frame.kps.size(); ++i)
+	{
+		const auto& sample = buffer.samples[i];
+		if (sample.depth == FLT_MAX || sample.fid == UINT32_MAX)
+			continue;
+		const auto& p = frame.kps[i].pt;
+		frame.cam->image2World(p.x, p.y, sample.depth, frame.P3Ds[i]);
+		frame.fIds[i] = sample.fid;
+	}
+}
+
 bool ProcessorWithMeshCom::extract()
 {
 	btm_->enableFCenters();
@@ -379,16 +459,19 @@ bool ProcessorWithMeshCom::extract()
 	camParams[3] = cam_.cy();
 	int w = cam_.wide();
 	int h = cam_.height();
-	proHandle_ = CUDA_LYJ::initProjector(btm_->getVertexs()[0].data(), btm_->getVn(), btm_->getFCenters()[0].data(), btm_->getFNormals()[0].data(), btm_->getFaces()[0].vId_, btm_->getFn(), camParams.data(), w, h);
-	if (!proHandle_)
-		return false;
-	proCaches_.resize(threadNum_);
-	pBuffers_.resize(threadNum_);
-	for (int i = 0; i < threadNum_; ++i)
+	if (proHandle_)
 	{
-		proCaches_[i].init(btm_->getVn(), btm_->getFn(), w, h);
-		pBuffers_[i].init(w, h, btm_);
+		CUDA_LYJ::release(proHandle_);
+		proHandle_ = nullptr;
 	}
+	proHandle_ = CUDA_LYJ::initProjector(btm_->getVertexs()[0].data(), btm_->getVn(), nullptr,
+		btm_->getFNormals()[0].data(), btm_->getFaces()[0].vId_, btm_->getFn(), camParams.data(), w, h);
+	if (!proHandle_)
+		throw std::runtime_error("Failed to initialize the CUDA mesh projector");
+	if (threadNum_ < 1)
+		threadNum_ = 1;
+	const size_t workers = static_cast<size_t>(threadNum_);
+	proCaches_.resize((std::min)(workers, projectionLocks_.size()));
 
 	int imgSize = imgs_.size();
 	extractDatas_.resize(imgSize);
@@ -405,35 +488,17 @@ bool ProcessorWithMeshCom::extract()
 	auto funcExtracOrb = [&](uint64_t _s, uint64_t _e, uint32_t _id) {
 		cv::Mat imgCV;
 		cv::Mat imgCVGray;
+		ProBufferCom buffer;
 		cv::Ptr<cv::ORB> orb = cv::ORB::create(8192);
 		for (int ind = _s; ind < _e; ++ind)
 		{
-			pBuffers_[_id].updateTcw(extractDatas_[ind].Tcw);
-			CUDA_LYJ::project(proHandle_, proCaches_[_id], pBuffers_[_id].Tcw.data(), (float*)pBuffers_[_id].depthsM.data, pBuffers_[_id].fIds.data(), pBuffers_[_id].allVisiblePIds.data(), pBuffers_[_id].allVisibleFIds.data(), pBuffers_[_id].minD, pBuffers_[_id].maxD, pBuffers_[_id].csTh, pBuffers_[_id].detDTh);
-
 			extractDatas_[ind].img->decompressCVMat(imgCV);
 			cv::cvtColor(imgCV, imgCVGray, cv::COLOR_BGR2GRAY);
 			cv::GaussianBlur(imgCVGray, imgCVGray, cv::Size(3, 3), 0);
 			orb->detectAndCompute(imgCVGray, cv::Mat(), extractDatas_[ind].kps, extractDatas_[ind].descs);
 			extractDatas_[ind].grid.reset(new ImageProcess_LYJ::FeatureGridConst(extractDatas_[ind].kps));
 
-			auto& P3Ds = extractDatas_[ind].P3Ds;
-			auto& kps = extractDatas_[ind].kps;
-			P3Ds.assign(kps.size(), Eigen::Vector3f(0, 0, 0));
-			extractDatas_[ind].fIds.assign(kps.size(), -1);
-			for (int i = 0; i < kps.size(); ++i)
-			{
-				int r = kps[i].pt.y;
-				int c = kps[i].pt.x;
-				const float& d = pBuffers_[_id].depthsM.at<float>(r, c);
-				const unsigned int& fId = pBuffers_[_id].fIds[r * w + c];
-				if (d == FLT_MAX || fId == UINT32_MAX)
-					continue;
-				extractDatas_[ind].cam->image2World(kps[i].pt.x, kps[i].pt.y, d, P3Ds[i]);
-				extractDatas_[ind].fIds[i] = fId;
-			}
-
-
+			projectFrame(extractDatas_[ind], buffer, _id, bDebugExtract);
 			if (bDebugExtract)
 			{
 				cv::Mat depthsShow(h, w, CV_8UC1);
@@ -442,7 +507,7 @@ bool ProcessorWithMeshCom::extract()
 				{
 					for (int c = 0; c < w; ++c)
 					{
-						float d = pBuffers_[_id].depthsM.at<float>(r, c);
+						float d = buffer.depthsM.at<float>(r, c);
 						if (d == FLT_MAX)
 							continue;
 						int di = d / 10;
@@ -457,7 +522,7 @@ bool ProcessorWithMeshCom::extract()
 				{
 					for (int c = 0; c < w; ++c)
 					{
-						uint fId = pBuffers_[_id].fIds[r * w + c];
+						uint fId = buffer.fIds[r * w + c];
 						if (fId == UINT32_MAX)
 							continue;
 						ps.push_back(ctrs[fId]);
@@ -478,8 +543,7 @@ bool ProcessorWithMeshCom::extract()
 		int thdNum = threadNum_;
 		if (bDebugExtract)
 			thdNum = 1;
-		COMMON_LYJ::ThreadPool threadPool(thdNum);
-		threadPool.processWithId(funcExtracOrb, 0, imgSize);
+		runProjectionTasks(thdNum, imgSize, funcExtracOrb);
 		std::cout << "extract time: "
 			<< std::chrono::duration_cast<std::chrono::milliseconds>(
 				std::chrono::high_resolution_clock::now() - t_start).count() << " ms\n";
@@ -739,37 +803,14 @@ void ProcessorWithMeshCom::dump2D(std::string _path)
 bool ProcessorWithMeshCom::generate3DInfos()
 {
 	int imgSize = imgs_.size();
-	int w = cam_.wide();
-	int h = cam_.height();
-	auto funcGenerate3D = [&](uint64_t _s, uint64_t _e, uint32_t _id) {
-		for (int ind = _s; ind < _e; ++ind)
-		{
-			pBuffers_[_id].updateTcw(extractDatas_[ind].Tcw);
-			CUDA_LYJ::project(proHandle_, proCaches_[_id], pBuffers_[_id].Tcw.data(), (float*)pBuffers_[_id].depthsM.data, pBuffers_[_id].fIds.data(), pBuffers_[_id].allVisiblePIds.data(), pBuffers_[_id].allVisibleFIds.data(), pBuffers_[_id].minD, pBuffers_[_id].maxD, pBuffers_[_id].csTh, pBuffers_[_id].detDTh);
-
-			auto& P3Ds = extractDatas_[ind].P3Ds;
-			auto& kps = extractDatas_[ind].kps;
-			P3Ds.assign(kps.size(), Eigen::Vector3f(0, 0, 0));
-			extractDatas_[ind].fIds.assign(kps.size(), -1);
-			for (int i = 0; i < kps.size(); ++i)
-			{
-				int r = kps[i].pt.y;
-				int c = kps[i].pt.x;
-				const float& d = pBuffers_[_id].depthsM.at<float>(r, c);
-				const unsigned int& fId = pBuffers_[_id].fIds[r * w + c];
-				if (d == FLT_MAX || fId == UINT32_MAX)
-					continue;
-				extractDatas_[ind].cam->image2World(kps[i].pt.x, kps[i].pt.y, d, P3Ds[i]);
-				extractDatas_[ind].fIds[i] = fId;
-			}
-
-		}
-		};
+	auto funcGenerate3D = [&](uint64_t begin, uint64_t end, uint32_t id) {
+		ProBufferCom buffer;
+		for (uint64_t ind = begin; ind < end; ++ind)
+			projectFrame(extractDatas_[ind], buffer, id, false);
+	};
 	{
 		auto t_start = std::chrono::high_resolution_clock::now();
-		int thdNum = threadNum_;
-		COMMON_LYJ::ThreadPool threadPool(thdNum);
-		threadPool.processWithId(funcGenerate3D, 0, imgSize);
+		runProjectionTasks(threadNum_, imgSize, funcGenerate3D);
 		std::cout << "generate 3D time: "
 			<< std::chrono::duration_cast<std::chrono::milliseconds>(
 				std::chrono::high_resolution_clock::now() - t_start).count() << " ms\n";

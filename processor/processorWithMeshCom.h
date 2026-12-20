@@ -3,6 +3,8 @@
 
 #include "processorVP.h"
 #include <CUDAInclude.h>
+#include <array>
+#include <mutex>
 #include <DBoW3/DBoW3.h>
 #include <common/CommonAlgorithm.h>
 
@@ -52,39 +54,10 @@ struct MatchDataCom
 };
 struct ProBufferCom
 {
-	ProBufferCom() {}
-	ProBufferCom(const int& _w, const int& _h, COMMON_LYJ::BaseTriMesh* _btmPtr, const float& _minD = 0.01f, const float& _maxD = FLT_MAX, const float& _csTh = 0.5f, const float& _detDTh = 0.01f)
-	{
-		init(_w, _h, _btmPtr, _minD, _maxD, _csTh, _detDTh);
-	}
-	void updateTcw(const COMMON_LYJ::Pose3D& _Tcw)
-	{
-		_Tcw.getMatrix34f(Tcw);
-	}
-
-	void init(const int& _w, const int& _h, COMMON_LYJ::BaseTriMesh* _btmPtr, const float& _minD = 0.01f, const float& _maxD = FLT_MAX, const float& _csTh = 0.5f, const float& _detDTh = 0.01f)
-	{
-		w = _w;
-		h = _h;
-		btmPtr = _btmPtr;
-		minD = _minD;
-		maxD = _maxD;
-		csTh = _csTh;
-		detDTh = _detDTh;
-		depthsM = cv::Mat(h, w, CV_32FC1);
-		fIds.assign(w * h, UINT32_MAX);
-		allVisiblePIds.assign(_btmPtr->getVn(), 0);
-		allVisibleFIds.assign(_btmPtr->getFn(), 0);
-	}
-
-	int w = 0;
-	int h = 0;
-	COMMON_LYJ::BaseTriMesh* btmPtr = nullptr;
-	Eigen::Matrix<float, 3, 4> Tcw;
+	std::vector<int2> pixels;
+	std::vector<CUDA_LYJ::DepthID2> samples;
 	cv::Mat depthsM;
 	std::vector<uint> fIds;
-	std::vector<char> allVisiblePIds;
-	std::vector<char> allVisibleFIds;
 	float minD = 0.01f;
 	float maxD = FLT_MAX;
 	float csTh = 0.5f;
@@ -122,7 +95,9 @@ protected:
 	std::vector<MatchDataCom> matchDatas_;
 	CUDA_LYJ::ProHandle proHandle_ = nullptr;
 	std::vector<CUDA_LYJ::ProjectorCache> proCaches_;
-	std::vector<ProBufferCom> pBuffers_;
+	// CPU feature extraction can use more workers than there are GPU workspaces.
+	std::array<std::mutex, 2> projectionLocks_;
+	void projectFrame(ExtractDataCom& frame, ProBufferCom& buffer, uint32_t worker, bool debug);
 
 	std::shared_ptr<DBoW3::Vocabulary> voc_ = nullptr;
 	std::shared_ptr<DBoW3::Database> vocDB_ = nullptr;
