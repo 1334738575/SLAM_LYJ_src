@@ -102,6 +102,8 @@ namespace FASTSFM_LYJ
         FeatureBackend feature_type = FeatureBackend::Sift;
 #endif
         DescriptorBackend descriptor_type = DescriptorBackend::Auto;
+        int aliked_max_points = 4096;
+        bool aliked_guided = true;
         COMMON_LYJ::CameraType camera_type = COMMON_LYJ::DEFAULT;
 
         int sequence_window = 30;

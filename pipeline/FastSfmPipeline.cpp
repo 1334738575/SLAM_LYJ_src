@@ -761,6 +761,8 @@ namespace FASTSFM_LYJ
             processor_options.output_directory = outputDir();
             processor_options.feature_type = toTexFeature(options.feature_type);
             processor_options.descriptor_type = toTexDescriptor(options.descriptor_type);
+            processor_options.aliked.max_points = options.aliked_max_points;
+            processor_options.aliked.guided = options.aliked_guided;
             processor_options.sequence_window = options.sequence_window;
             processor_options.sequence_only = options.sequence_only;
             processor_options.extract_point_features = options.extract_point_features;
@@ -2065,6 +2067,8 @@ namespace FASTSFM_LYJ
         const bool features_changed =
             previous.feature_type != options.feature_type ||
             previous.descriptor_type != options.descriptor_type ||
+            previous.aliked_max_points != options.aliked_max_points ||
+            previous.aliked_guided != options.aliked_guided ||
             previous.extract_point_features != options.extract_point_features ||
             previous.extract_edge_features != options.extract_edge_features ||
             previous.sequence_window != options.sequence_window ||
