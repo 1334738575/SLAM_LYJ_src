@@ -454,7 +454,8 @@ namespace SLAM_LYJ_Tex
 		void filterMatches(
 			COMMON_LYJ::ThreadPool *parallel,
 			const std::vector<FrameDataTexAbr *> &frame_data_abrs,
-			std::vector<MatchDataTexAbr *> &match_data_abrs)
+			const std::vector<MatchDataTexAbr *> &match_data_abrs,
+			double center_fraction = 0.0, const std::function<bool()> &should_stop = {})
 		{
 			auto func_filter = [&](uint64_t start, uint64_t end)
 			{
@@ -462,6 +463,7 @@ namespace SLAM_LYJ_Tex
 				uint32_t local_id2 = 0;
 				for (uint64_t i = start; i < end; ++i)
 				{
+					if (should_stop && should_stop()) return;
 					MatchDataAbr::uint64toTwoUint32(match_data_abrs[static_cast<size_t>(i)]->id, local_id1, local_id2);
 					if (local_id1 >= frame_data_abrs.size() || local_id2 >= frame_data_abrs.size())
 					{
@@ -470,7 +472,7 @@ namespace SLAM_LYJ_Tex
 					MatcherTex::filerMatches(
 						frame_data_abrs[static_cast<size_t>(local_id1)],
 						frame_data_abrs[static_cast<size_t>(local_id2)],
-						match_data_abrs[static_cast<size_t>(i)]);
+						match_data_abrs[static_cast<size_t>(i)], center_fraction);
 				}
 			};
 			if (parallel)
@@ -708,6 +710,52 @@ namespace SLAM_LYJ_Tex
 		}
 		return true;
 	}
+	bool ProcessorTex::matchDescriptorPairs(const std::vector<FrameDataTexAbr *> &frames,
+		std::vector<MatchDataTex> &pairs, bool verify, double center_fraction,
+		const std::function<bool()> &should_stop)
+	{
+		AlikedFeatureMatcher::Verify check;
+		if (verify)
+			check = [&](std::vector<MatchDataTexAbr *> &pending) {
+				filterMatches(parallel_, frames, pending, center_fraction, should_stop);
+			};
+
+		if (isAliked(options_.feature_type))
+		{
+#ifdef SLAM_LYJ_WITH_VULKAN_ALIKED
+			try
+			{
+				AlikedFeatureMatcher backend(options_.aliked);
+				backend.matchPairs(frames, options_.pre_tcws, pairs, check, should_stop);
+			}
+			catch (const std::exception &e)
+			{
+				std::cerr << "[ALIKED] matching failed: " << e.what() << "\n";
+				return false;
+			}
+#else
+			std::cerr << "[ALIKED] configure with -DSLAM_LYJ_WITH_VULKAN_ALIKED=ON\n";
+			return false;
+#endif
+		}
+		else
+		{
+			MatcherTex matcher;
+			std::vector<MatchDataTexAbr *> pending;
+			if (verify) pending.reserve(pairs.size());
+			for (auto &pair : pairs)
+			{
+				if (should_stop && should_stop()) return false;
+				uint32_t first, second;
+				MatchDataAbr::uint64toTwoUint32(pair.id, first, second);
+				matcher.matchTex(frames.at(first), frames.at(second), &pair);
+				if (verify) pending.push_back(&pair);
+			}
+			if (check) check(pending);
+		}
+		return !should_stop || !should_stop();
+	}
+
 	bool ProcessorTex::matchFeaturesTex(const std::vector<FrameDataTexAbr *> &_frameDatas, const std::vector<std::vector<bool>> &_pairDatas, std::vector<MatchDataTexAbr *> &_matchDatas)
 	{
 		COMMON_LYJ::Timer t;
@@ -732,37 +780,9 @@ namespace SLAM_LYJ_Tex
 					++cnt;
 				}
 
-		if (isAliked(options_.feature_type))
-		{
-#ifdef SLAM_LYJ_WITH_VULKAN_ALIKED
-			try
-			{
-				AlikedFeatureMatcher backend(options_.aliked);
-				backend.matchPairs(_frameDatas, options_.pre_tcws, matchDatas_,
-					[&](std::vector<MatchDataTexAbr *> &pairs) {
-						filterMatches(parallel_, _frameDatas, pairs);
-					});
-			}
-			catch (const std::exception &e)
-			{
-				std::cerr << "[ALIKED] matching failed: " << e.what() << "\n";
-				return false;
-			}
-#else
-			std::cerr << "[ALIKED] configure with -DSLAM_LYJ_WITH_VULKAN_ALIKED=ON\n";
+		// Guided ALIKED retries need geometric verification while the GPU cache is live.
+		if (!matchDescriptorPairs(_frameDatas, matchDatas_, isAliked(options_.feature_type)))
 			return false;
-#endif
-		}
-		else
-		{
-			MatcherTex mther;
-			uint32_t id1, id2;
-			for (int i = 0; i < mSz; ++i)
-			{
-				MatchDataAbr::uint64toTwoUint32(_matchDatas[i]->id, id1, id2);
-				mther.matchTex(_frameDatas[id1], _frameDatas[id2], _matchDatas[i]);
-			}
-		}
 		if (!isAliked(options_.feature_type))
 			std::cout << "init match cost: " << t.elapsed() << " ms" << std::endl;
 

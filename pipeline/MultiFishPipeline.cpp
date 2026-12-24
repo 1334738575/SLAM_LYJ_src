@@ -1247,9 +1247,16 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
 
     ProcessorTex::Options options;
     options.output_directory = output.string();
-	options.sequence_window = sequence_window;
-    options.feature_type = defaultFeatureType;
-    options.descriptor_type = DescriptorType::Sift;
+    options.sequence_window = sequence_window;
+    options.feature_type = config.feature_type;
+    options.descriptor_type = config.descriptor_type;
+    options.aliked = config.aliked;
+    if (isAliked(config.feature_type) && config.aliked.guided)
+    {
+        options.pre_tcws.reserve(frames.size());
+        for (const auto& frame : frames)
+            options.pre_tcws.push_back(frame.getTcw());
+    }
     options.sequence_only = true;
     options.mesh = nullptr;
     ProcessorTex processor(nullptr, options);
@@ -1327,13 +1334,30 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
     else
     {
     multiFishStageStarted(FASTSFM_LYJ::MultiFishStage::FeatureExtraction, "feature extraction");
-    options.extract_features_only = true;
+    const char* backend = "SIFT";
+    switch (config.feature_type)
+    {
+    case FeatureType::Orb: backend = "ORB"; break;
+    case FeatureType::AlikedT16: backend = "ALIKED T16"; break;
+    case FeatureType::AlikedN16: backend = "ALIKED N16"; break;
+    case FeatureType::SiftGpu:
+#ifdef SLAM_LYJ_WITH_SIFTGPU
+        backend = "SIFT GPU";
+#else
+        std::cout << "[multi-fish] SIFT GPU unavailable, using OpenCV SIFT\n";
+#endif
+        break;
+    case FeatureType::Sift: break;
+    }
+    std::cout << "[multi-fish] feature=" << backend << ", views=" << frames.size() << "\n";
     if (!processor.extractFeaturesTex(frame_ptrs))
     {
         multiFishStageFinished(FASTSFM_LYJ::MultiFishStage::FeatureExtraction, false, "feature extraction failed");
         return 1;
     }
-    options.extract_features_only = false;
+    const auto& desc = frames.front().orbDescriptors;
+    std::cout << "[multi-fish] first view: " << desc.rows << " features, descriptor="
+              << desc.cols << (desc.type() == CV_8U ? " bytes" : " floats") << "\n";
     multiFishStageFinished(FASTSFM_LYJ::MultiFishStage::FeatureExtraction, true, "features extracted");
     if (config.pair_test_only)
     {
@@ -1350,28 +1374,27 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
         const fs::path pair_output = output /
             ("pair_test_" + std::to_string(config.test_frame_a) + "_" + std::to_string(config.test_frame_b));
         fs::create_directories(pair_output);
-        MatcherTex pair_matcher;
         auto testCameraPair = [&](size_t view_a, size_t view_b, const std::string& name,
-                                  size_t frame_a, size_t frame_b, size_t& raw_count,
-                                  size_t& inlier_count) -> bool
+                                  size_t& raw_count, size_t& inlier_count) -> bool
         {
-            MatchDataTex match;
+            std::vector<MatchDataTex> pair(1);
+            MatchDataTex& match = pair.front();
             MatchDataAbr::twoUint32toUint64(
                 static_cast<uint32_t>(view_a), static_cast<uint32_t>(view_b), match.id);
-            pair_matcher.matchTex(frame_ptrs[view_a], frame_ptrs[view_b], &match);
+            if (!processor.matchDescriptorPairs(frame_ptrs, pair, false)) return false;
             raw_count = match.orbMatches.size();
             const fs::path side_output = pair_output / name;
             fs::create_directories(side_output);
             size_t finite_count = 0;
             size_t positive_depth_count = 0;
             const bool triangulation_ok = writePriorEssentialTriangulation(
-                side_output, frames[frame_a], frames[frame_b], match.orbMatches,
+                side_output, frames[view_a], frames[view_b], match.orbMatches,
                 0.02, inlier_count, finite_count, positive_depth_count);
             std::ofstream pair_details(side_output / "pair_match_summary.txt");
             if (pair_details.is_open())
             {
-                pair_details << "frame_a " << frames[frame_a].frameId << "\n";
-                pair_details << "frame_b " << frames[frame_b].frameId << "\n";
+                pair_details << "frame_a " << frames[view_a].frameId << "\n";
+                pair_details << "frame_b " << frames[view_b].frameId << "\n";
                 pair_details << "raw_matches " << raw_count << "\n";
                 pair_details << "prior_essential_inliers " << inlier_count << "\n";
                 pair_details << "finite_ray_intersections " << finite_count << "\n";
@@ -1379,14 +1402,13 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
                              << positive_depth_count << "\n";
             }
             return triangulation_ok &&
-                writeSubimageMatches(side_output, frames[frame_a], frames[frame_b], name);
+                writeSubimageMatches(side_output, frames[view_a], frames[view_b], name);
         };
         size_t left_raw = 0, left_inliers = 0, right_raw = 0, right_inliers = 0;
         if (!testCameraPair(left_a, left_b, use_cam0 ? "cam0" : "cam1",
-                            config.test_frame_a, config.test_frame_b, left_raw, left_inliers) ||
+                            left_raw, left_inliers) ||
             (!single_camera &&
-             !testCameraPair(right_a, right_b, "cam1", config.test_frame_a, config.test_frame_b,
-                             right_raw, right_inliers)))
+             !testCameraPair(right_a, right_b, "cam1", right_raw, right_inliers)))
         {
             std::cerr << "failed to write arbitrary frame-pair diagnostics\n";
             return 1;
@@ -1416,48 +1438,35 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
     multiFishStageStarted(FASTSFM_LYJ::MultiFishStage::PairGeneration, "pair generation");
     if (!processor.generatPairsTex(frame_ptrs, pair_data)) return 1;
     multiFishStageFinished(FASTSFM_LYJ::MultiFishStage::PairGeneration, true, "pairs generated");
-    // Pair generation may connect every view pair within the sequence window.
-    // Reserve the full upper bound so match_ptrs remains valid while matches
-    // are appended (reallocation would invalidate the stored addresses).
-    const size_t view_count = pair_data.size();
-    const size_t pair_capacity = view_count > 1
-        ? (view_count * (view_count - 1)) / 2
-        : 0U;
-    matches.reserve(pair_capacity);
-    match_ptrs.reserve(matches.capacity());
-    MatcherTex matcher;
     multiFishStageStarted(FASTSFM_LYJ::MultiFishStage::Matching, "feature matching");
     for (size_t first = 0; first < pair_data.size(); ++first)
-    {
-        if (callbacks.should_stop && callbacks.should_stop())
-        {
-            std::cout << "[multi-fish] stop requested during matching\n";
-            multiFishStageFinished(FASTSFM_LYJ::MultiFishStage::Matching, false, "stopped");
-            return 1;
-        }
         for (size_t second = first + 1; second < pair_data.size(); ++second)
             if (pair_data[first][second])
             {
                 matches.emplace_back();
-                MatchDataTex& match = matches.back();
-                MatchDataAbr::twoUint32toUint64(
-                    static_cast<uint32_t>(first), static_cast<uint32_t>(second), match.id);
-                matcher.matchTex(frame_ptrs[first], frame_ptrs[second], &match);
-                MatcherTex::filerMatches(frame_ptrs[first], frame_ptrs[second], &match,
-                                         config.center_match_fraction);
-                if (config.prior_epipolar_threshold > 0.0)
-                    filterMatchesByPriorEpipolar(match,
-                        *static_cast<FrameDataTex*>(frame_ptrs[first]),
-                        *static_cast<FrameDataTex*>(frame_ptrs[second]),
-                        config.prior_epipolar_threshold);
-                if (rejectByPriorRotation(match,
-                        *static_cast<FrameDataTex*>(frame_ptrs[first]),
-                        *static_cast<FrameDataTex*>(frame_ptrs[second]),
-                        config.max_prior_rotation_angle_deg))
-                    ++prior_rotation_rejected;
-                match_ptrs.push_back(&match);
+                MatchDataAbr::twoUint32toUint64(static_cast<uint32_t>(first),
+                    static_cast<uint32_t>(second), matches.back().id);
             }
-        }
+
+    if (!processor.matchDescriptorPairs(frame_ptrs, matches, true,
+                                        config.center_match_fraction, callbacks.should_stop))
+    {
+        const bool stopped = callbacks.should_stop && callbacks.should_stop();
+        multiFishStageFinished(FASTSFM_LYJ::MultiFishStage::Matching, false,
+                               stopped ? "stopped" : "feature matching failed");
+        return 1;
+    }
+    match_ptrs.reserve(matches.size());
+    for (auto& match : matches)
+    {
+        match_ptrs.push_back(&match);
+        uint32_t first, second;
+        MatchDataAbr::uint64toTwoUint32(match.id, first, second);
+        if (config.prior_epipolar_threshold > 0.0)
+            filterMatchesByPriorEpipolar(match, frames[first], frames[second], config.prior_epipolar_threshold);
+        if (rejectByPriorRotation(match, frames[first], frames[second], config.max_prior_rotation_angle_deg))
+            ++prior_rotation_rejected;
+    }
     }
     std::cout << "prior-rotation check: rejected pairs=" << prior_rotation_rejected
               << " (max angle deg=" << config.max_prior_rotation_angle_deg << ")\n";

@@ -1,5 +1,8 @@
 #pragma once
 
+#include "extractor/extractorTex.h"
+#include "matcher/AlikedFeatureMatcher.h"
+
 #include <functional>
 #include <string>
 #include <memory>
@@ -37,6 +40,9 @@ namespace FASTSFM_LYJ
         int test_frame_a = 20;
         int test_frame_b = 40;
         bool fastmap = false;
+        SLAM_LYJ_Tex::FeatureType feature_type = SLAM_LYJ_Tex::defaultFeatureType;
+        SLAM_LYJ_Tex::DescriptorType descriptor_type = SLAM_LYJ_Tex::DescriptorType::Auto;
+        SLAM_LYJ_Tex::AlikedFeatureMatcher::Options aliked;
     };
 
     enum class MultiFishStage

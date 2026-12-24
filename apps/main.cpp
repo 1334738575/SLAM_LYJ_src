@@ -1,3 +1,4 @@
+#include "FeatureArguments.h"
 #include "pipeline/Reconstruction.h"
 #ifdef SLAM_LYJ_WITH_MATCH_VIEWER
 #include "Windows/WindowsMatch2D.h"
@@ -95,22 +96,7 @@ int main(int argc, char **argv)
             config.jointIterations = std::max(1, std::stoi(argv[++i]));
         else if (arg == "--feature" && i + 1 < argc)
         {
-            const std::string value = argv[++i];
-            if (value == "sift")
-                config.featureType = SLAM_LYJ_Tex::FeatureType::Sift;
-            else if (value == "siftgpu")
-                config.featureType = SLAM_LYJ_Tex::FeatureType::SiftGpu;
-            else if (value == "orb")
-                config.featureType = SLAM_LYJ_Tex::FeatureType::Orb;
-            else if (value == "aliked" || value == "aliked-t16")
-                config.featureType = SLAM_LYJ_Tex::FeatureType::AlikedT16;
-            else if (value == "aliked-n16")
-                config.featureType = SLAM_LYJ_Tex::FeatureType::AlikedN16;
-            else
-            {
-                std::cerr << "[main] --feature expects sift, siftgpu, orb, aliked-t16 or aliked-n16\n";
-                return 1;
-            }
+            if (!FASTSFM_LYJ::parseFeatureType(argv[++i], config.featureType)) return 1;
         }
         else if (arg == "--aliked-global")
             config.aliked.guided = false;
@@ -118,18 +104,7 @@ int main(int argc, char **argv)
             config.aliked.max_points = std::stoi(argv[++i]);
         else if (arg == "--descriptor" && i + 1 < argc)
         {
-            const std::string value = argv[++i];
-            if (value == "auto")
-                config.descriptorType = SLAM_LYJ_Tex::DescriptorType::Auto;
-            else if (value == "sift")
-                config.descriptorType = SLAM_LYJ_Tex::DescriptorType::Sift;
-            else if (value == "orb")
-                config.descriptorType = SLAM_LYJ_Tex::DescriptorType::Orb;
-            else
-            {
-                std::cerr << "[main] --descriptor must be 'auto', 'sift', or 'orb'\n";
-                return 1;
-            }
+            if (!FASTSFM_LYJ::parseDescriptorType(argv[++i], config.descriptorType)) return 1;
         }
         else if (arg == "--sift-descriptor")
             config.descriptorType = SLAM_LYJ_Tex::DescriptorType::Sift;

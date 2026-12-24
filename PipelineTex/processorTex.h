@@ -76,6 +76,11 @@ namespace SLAM_LYJ_Tex
 
 		bool generatPairsTex(const std::vector<FrameDataTexAbr *> &_frameDatas, std::vector<std::vector<bool>> &_pairDatas) override;
 
+		// Match preselected view IDs, keeping the caller's rig frames and pair storage.
+		bool matchDescriptorPairs(const std::vector<FrameDataTexAbr *> &frames,
+			std::vector<MatchDataTex> &pairs, bool verify, double center_fraction = 0.0,
+			const std::function<bool()> &should_stop = {});
+
 		bool matchFeaturesTex(const std::vector<FrameDataTexAbr *> &_frameDatas, const std::vector<std::vector<bool>> &_pairDatas, std::vector<MatchDataTexAbr *> &_matchDatas) override;
 
 		bool reconstructTex(std::vector<FrameDataTexAbr *> &_frameDatas, const std::vector<MatchDataTexAbr *> &_matchDatas) override;

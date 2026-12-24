@@ -1,4 +1,5 @@
 #include "pipeline/FastSfmPipeline.h"
+#include "pipeline/FeatureConversion.h"
 
 #include <Eigen/Geometry>
 
@@ -378,38 +379,6 @@ namespace FASTSFM_LYJ
         std::string cameraModelName(const COMMON_LYJ::CameraModule &camera)
         {
             return camera.getType() == COMMON_LYJ::FISHEYE ? "fisheye" : "pinhole";
-        }
-
-        SLAM_LYJ_Tex::FeatureType toTexFeature(FeatureBackend backend)
-        {
-            switch (backend)
-            {
-            case FeatureBackend::AlikedT16:
-                return SLAM_LYJ_Tex::FeatureType::AlikedT16;
-            case FeatureBackend::AlikedN16:
-                return SLAM_LYJ_Tex::FeatureType::AlikedN16;
-            case FeatureBackend::Orb:
-                return SLAM_LYJ_Tex::FeatureType::Orb;
-            case FeatureBackend::SiftGpu:
-                return SLAM_LYJ_Tex::FeatureType::SiftGpu;
-            case FeatureBackend::Sift:
-            default:
-                return SLAM_LYJ_Tex::FeatureType::Sift;
-            }
-        }
-
-        SLAM_LYJ_Tex::DescriptorType toTexDescriptor(DescriptorBackend backend)
-        {
-            switch (backend)
-            {
-            case DescriptorBackend::Sift:
-                return SLAM_LYJ_Tex::DescriptorType::Sift;
-            case DescriptorBackend::Orb:
-                return SLAM_LYJ_Tex::DescriptorType::Orb;
-            case DescriptorBackend::Auto:
-            default:
-                return SLAM_LYJ_Tex::DescriptorType::Auto;
-            }
         }
 
         // Matches the BFS initialisation used by OptimizerTex so the explicit

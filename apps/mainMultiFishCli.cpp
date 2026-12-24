@@ -1,3 +1,4 @@
+#include "FeatureArguments.h"
 #include "pipeline/MultiFishPipeline.h"
 
 #include <algorithm>
@@ -14,6 +15,17 @@ int main(int argc, char** argv)
         else if (argument == "--output-dir" && index + 1 < argc) options.output_dir = argv[++index];
         else if (argument == "--max-frames" && index + 1 < argc) options.max_frames = std::max(1, std::stoi(argv[++index]));
         else if (argument == "--sequence-window" && index + 1 < argc) options.sequence_window = std::max(1, std::stoi(argv[++index]));
+        else if (argument == "--feature")
+        {
+            if (++index >= argc || !FASTSFM_LYJ::parseFeatureType(argv[index], options.feature_type)) return 1;
+        }
+        else if (argument == "--descriptor")
+        {
+            if (++index >= argc || !FASTSFM_LYJ::parseDescriptorType(argv[index], options.descriptor_type)) return 1;
+        }
+        else if (argument == "--aliked-global") options.aliked.guided = false;
+        else if (argument == "--aliked-max-points" && index + 1 < argc)
+            options.aliked.max_points = std::stoi(argv[++index]);
         else if (argument == "--prior-only") options.prior_only = true;
         else if (argument == "--optimize-rig-extrinsics") options.optimize_rig_extrinsics = true;
         else if (argument == "--fastmap") options.fastmap = true;
@@ -42,7 +54,9 @@ int main(int argc, char** argv)
         else if (argument == "--test-frame-b" && index + 1 < argc) options.test_frame_b = std::stoi(argv[++index]);
         else if (argument == "--help")
         {
-            std::cout << "usage: sparse_reconstruction_multi_fish [--dataset DIR] [--output-dir DIR] [--max-frames N] [--sequence-window N] [--camera cam0|cam1|both] [--max-prior-rotation-deg DEG] [--center-match-fraction F] [--prior-epipolar-threshold T] [--colmap-matches DIR] [--lightglue DIR] [--prior-only] [--prior-pose-init | --fastmap] [--undistort-only] [--subimage-match-only] [--pair-test-only --test-frame-a N --test-frame-b N]\n";
+            std::cout << "usage: sparse_reconstruction_multi_fish [--dataset DIR] [--output-dir DIR] [--max-frames N] [--sequence-window N]\n"
+                         "  [--feature sift|siftgpu|orb|aliked-t16|aliked-n16] [--descriptor auto|sift|orb]\n"
+                         "  [--aliked-max-points N] [--aliked-global] [--camera cam0|cam1|both] [--max-prior-rotation-deg DEG] [--center-match-fraction F] [--prior-epipolar-threshold T] [--colmap-matches DIR] [--lightglue DIR] [--prior-only] [--prior-pose-init | --fastmap] [--undistort-only] [--subimage-match-only] [--pair-test-only --test-frame-a N --test-frame-b N]\n";
             return 0;
         }
     }
