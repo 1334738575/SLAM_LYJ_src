@@ -1,4 +1,5 @@
 #include "processorTex.h"
+#include "pipeline/FastSfmPipeline.h"
 #include "extractor/extractorTex.h"
 #include "pairGenerator/pairGeneratorTex.h"
 #include "matcher/matcherTex.h"
@@ -9,13 +10,16 @@
 #include <common/Timer.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -23,6 +27,11 @@
 using namespace SLAM_LYJ_Abstract;
 namespace SLAM_LYJ_Tex
 {
+	namespace
+	{
+		bool writeFeatureBinFromFrames(const std::vector<FrameDataTexAbr *> &_frameDatas, const std::string &path);
+	}
+
 	namespace
 	{
 		bool readToken(std::istream &is, const std::string &expected)
@@ -572,11 +581,72 @@ namespace SLAM_LYJ_Tex
 #ifdef SLAM_LYJ_WITH_VULKAN_ALIKED
 				try
 				{
-					AlikedFeatureMatcher backend(options_.aliked);
-					for (auto *frame : _frameDatas)
-					{
+					for (FrameDataTexAbr *frame : _frameDatas)
 						if (!frame) return false;
-						backend.extract(*static_cast<FrameDataTex *>(frame));
+
+					// Each ALIKED extractor owns a complete Vulkan context and
+					// workspace, so independent frames can be extracted by
+					// several matcher instances concurrently. The CPU-side
+					// tile preprocessing and peak detection then overlap with
+					// the GPU work of other workers instead of idling the GPU.
+					int requestedWorkers = 4;
+					if (const char *workers = std::getenv("FASTSFM_ALIKED_THREADS"))
+					{
+						const int parsed = std::atoi(workers);
+						if (parsed > 0) requestedWorkers = parsed;
+					}
+					const int hardware = static_cast<int>(std::thread::hardware_concurrency());
+					const int workerCount = std::max(1, std::min({
+						requestedWorkers, hardware > 0 ? hardware : 1,
+						static_cast<int>(_frameDatas.size())}));
+					std::cout << "[ALIKED] extract workers=" << workerCount << std::endl;
+					if (workerCount <= 1)
+					{
+						AlikedFeatureMatcher backend(options_.aliked);
+						for (auto *frame : _frameDatas)
+							backend.extract(*static_cast<FrameDataTex *>(frame));
+					}
+					else
+					{
+						std::atomic<size_t> nextFrame{0};
+						std::atomic<bool> failed{false};
+						std::exception_ptr firstError;
+						std::mutex errorMutex;
+						std::vector<std::thread> workers;
+						workers.reserve(static_cast<size_t>(workerCount));
+						for (int worker = 0; worker < workerCount; ++worker)
+						{
+							workers.emplace_back([&]() {
+								try
+								{
+									// One context per thread: no shared Vulkan
+									// command buffers or scratch memory.
+									AlikedFeatureMatcher backend(options_.aliked);
+									for (;;)
+									{
+										if (failed.load(std::memory_order_relaxed))
+											break;
+										const size_t index = nextFrame.fetch_add(
+											1, std::memory_order_relaxed);
+										if (index >= _frameDatas.size())
+											break;
+										backend.extract(*static_cast<FrameDataTex *>(
+											_frameDatas[index]));
+									}
+								}
+								catch (...)
+								{
+									failed.store(true, std::memory_order_relaxed);
+									std::lock_guard<std::mutex> lock(errorMutex);
+									if (!firstError)
+										firstError = std::current_exception();
+								}
+							});
+						}
+						for (auto &worker : workers)
+							worker.join();
+						if (firstError)
+							std::rethrow_exception(firstError);
 					}
 				}
 				catch (const std::exception &e)
@@ -595,9 +665,9 @@ namespace SLAM_LYJ_Tex
 				for (FrameDataTexAbr *frame : _frameDatas)
 					exor.extractTex(frame);
 			}
-			if (options_.extract_features_only && !writeFeatureText(
+			if (options_.extract_features_only && !writeFeatureBinFromFrames(
 											_frameDatas,
-											(std::filesystem::path(options_.output_directory) / "features.txt").string()))
+											(std::filesystem::path(options_.output_directory) / "features.bin").string()))
 			{
 				std::cerr << "[feature-extract] failed to write point features\n";
 				return false;
@@ -703,10 +773,15 @@ namespace SLAM_LYJ_Tex
 		}
 		double tt = t.elapsed();
 		std::cout << "generate pair cost: " << tt << " ms" << std::endl;
-		const std::string pair_path = (std::filesystem::path(options_.output_directory) / "pairs.txt").string();
-		if (!writePairText(_pairDatas, pair_path))
+		std::vector<FASTSFM_LYJ::PairRecord> pair_records;
+		for (size_t first = 0; first < _pairDatas.size(); ++first)
+			for (size_t second = first + 1; second < _pairDatas[first].size(); ++second)
+				if (_pairDatas[first][second])
+					pair_records.push_back({static_cast<int>(first), static_cast<int>(second)});
+		const std::string pair_path = (std::filesystem::path(options_.output_directory) / "pairs.bin").string();
+		if (!FASTSFM_LYJ::writePairBin(pair_path, static_cast<int>(_pairDatas.size()), pair_records))
 		{
-			std::cerr << "[pair-text] failed to write generated pair text file\n";
+			std::cerr << "[pair-bin] failed to write generated pair bin file\n";
 		}
 		return true;
 	}
@@ -978,6 +1053,33 @@ namespace SLAM_LYJ_Tex
 		dumpTexToDirectory(_frameDatas, _matchDatas, options_.output_directory);
 	}
 
+	namespace
+	{
+		bool writeFeatureBinFromFrames(const std::vector<FrameDataTexAbr *> &_frameDatas, const std::string &path)
+		{
+			std::vector<FASTSFM_LYJ::FeatureFrameRecord> records(_frameDatas.size());
+			for (size_t i = 0; i < _frameDatas.size(); ++i)
+			{
+				const FrameDataTex *frame = static_cast<const FrameDataTex *>(_frameDatas[i]);
+				FASTSFM_LYJ::FeatureFrameRecord &record = records[i];
+				record.id = static_cast<int>(i);
+				if (frame == nullptr)
+					continue;
+				if (frame->cam)
+				{
+					record.width = frame->cam->wide();
+					record.height = frame->cam->height();
+					record.camera_model = frame->cam->getType() == COMMON_LYJ::FISHEYE ? "fisheye" : "pinhole";
+					record.camera_params = frame->cam->parameters();
+				}
+				record.keypoints.reserve(frame->orbKeypoints.size());
+				for (const cv::KeyPoint &keypoint : frame->orbKeypoints)
+					record.keypoints.push_back(keypoint.pt);
+			}
+			return FASTSFM_LYJ::writeFeatureBin(path, records);
+		}
+	}
+
 	void ProcessorTex::dumpTexToDirectory(
 		const std::vector<FrameDataTexAbr *> &_frameDatas,
 		const std::vector<MatchDataTexAbr *> &_matchDatas,
@@ -985,198 +1087,69 @@ namespace SLAM_LYJ_Tex
 	{
 		COMMON_LYJ::Timer t;
 		namespace fs = std::filesystem;
-		int frameSz = _frameDatas.size();
-		int matchSz = _matchDatas.size();
-		std::vector<FrameDataTex *> frameDatas(frameSz, nullptr);
-		std::vector<MatchDataTex *> matchDatas(matchSz, nullptr);
-		for (int i = 0; i < frameSz; ++i)
-			frameDatas[i] = static_cast<FrameDataTex *>(_frameDatas[i]);
-		for (int i = 0; i < matchSz; ++i)
-			matchDatas[i] = static_cast<MatchDataTex *>(_matchDatas[i]);
-
-		using namespace COMMON_LYJ;
+		const int frameSz = static_cast<int>(_frameDatas.size());
+		const int matchSz = static_cast<int>(_matchDatas.size());
 		const std::string dump_dir = output_dir.empty() ? "tmp/" : output_dir;
 		const fs::path dump_path(dump_dir);
 		std::error_code ec;
 		fs::create_directories(dump_path, ec);
 
-		int sz = frameDatas.size();
-		Data2DPoint data2DPoint;
-		Data2DLine data2DLine;
-		Data2DEdge data2DEdge;
-
-		std::vector<std::vector<cv::Point>> &allKPs = data2DPoint.m_allKeyPoints;
-		std::vector<std::vector<cv::Vec4f>> &allKLs = data2DLine.m_allKeyLines;
-		std::vector<std::vector<cv::Point>> &allKEs = data2DEdge.m_allEdgePoints;
-		allKPs.resize(sz);
-		allKLs.resize(sz);
-		allKEs.resize(sz);
-		std::vector<COMMON_LYJ::CompressedImage> comImgs(sz);
-		std::ofstream epipolarFile((dump_path / "epipolar.txt").string());
-		epipolarFile << "FrameSize " << sz << std::endl;
-		bool sharedCalibration = sz > 0 && frameDatas[0] != nullptr && frameDatas[0]->cam != nullptr;
-		for (int i = 1; sharedCalibration && i < sz; ++i)
+		std::vector<FASTSFM_LYJ::FeatureFrameRecord> features(frameSz);
+		for (int i = 0; i < frameSz; ++i)
 		{
-			sharedCalibration = frameDatas[i] != nullptr && frameDatas[i]->cam != nullptr &&
-				frameDatas[i]->cam->getType() == frameDatas[0]->cam->getType() &&
-				frameDatas[i]->cam->parameters() == frameDatas[0]->cam->parameters();
-		}
-		if (sharedCalibration)
-		{
-			const auto &sharedCamera = frameDatas[0]->cam;
-			epipolarFile << "camera "
-						 << (sharedCamera->getType() == COMMON_LYJ::FISHEYE ? "fisheye" : "pinhole")
-						 << " " << sharedCamera->parameters().size();
-			for (double value : sharedCamera->parameters())
-				epipolarFile << " " << value;
-			epipolarFile << std::endl;
-		}
-		else
-		{
-			// Mixed pinhole/fisheye rigs carry calibration with each frame.
-			epipolarFile << "camera per_frame" << std::endl;
-		}
-		for (int i = 0; i < sz; ++i)
-		{
-			const auto &imgData = frameDatas[i];
-			if (imgData == nullptr || imgData->cam == nullptr)
+			const FrameDataTex *frame = static_cast<const FrameDataTex *>(_frameDatas[i]);
+			FASTSFM_LYJ::FeatureFrameRecord &record = features[static_cast<size_t>(i)];
+			record.id = i;
+			if (frame == nullptr)
 				continue;
-			const std::vector<double> &cameraParameters = imgData->cam->parameters();
-			const auto &kps = imgData->orbKeypoints;
-			int szP = kps.size();
-			auto &kpsWin = allKPs[i];
-			kpsWin.resize(szP);
-			epipolarFile << "fid " << i << std::endl;
-			if (!sharedCalibration)
+			if (frame->cam)
 			{
-				epipolarFile << "camera "
-							 << (imgData->cam->getType() == COMMON_LYJ::FISHEYE ? "fisheye" : "pinhole")
-							 << " " << cameraParameters.size();
-				for (double value : cameraParameters)
-					epipolarFile << " " << value;
-				epipolarFile << std::endl;
+				record.width = frame->cam->wide();
+				record.height = frame->cam->height();
+				record.camera_model = frame->cam->getType() == COMMON_LYJ::FISHEYE ? "fisheye" : "pinhole";
+				record.camera_params = frame->cam->parameters();
 			}
-			epipolarFile << "imageSize " << imgData->cam->wide() << " " << imgData->cam->height() << std::endl;
-			epipolarFile << "kpSize " << szP << std::endl;
-			for (int j = 0; j < szP; ++j)
-			{
-				epipolarFile << kps[j].pt.x << " " << kps[j].pt.y << " ";
-				kpsWin[j].x = kps[j].pt.x;
-				kpsWin[j].y = kps[j].pt.y;
-			}
-			epipolarFile << std::endl;
-			int szL = 0;
-			int szE = 0;
-			(void)szL;
-			(void)szE;
-			comImgs[i] = *imgData->comImg;
+			record.keypoints.reserve(frame->orbKeypoints.size());
+			for (const cv::KeyPoint &keypoint : frame->orbKeypoints)
+				record.keypoints.push_back(keypoint.pt);
 		}
 
-		std::map<int64_t, std::vector<Mth>> &allPMs = data2DPoint.m_allPointMatches;
-		std::map<int64_t, std::vector<Mth>> &allLMs = data2DLine.m_allLineMatches;
-		std::map<int64_t, std::vector<Mth>> &allEMs = data2DEdge.m_allEdgeMatches;
-		std::ofstream relPoseFile((dump_path / "relPose.txt").string());
-		relPoseFile << "FrameSize " << sz << std::endl;
-		uint32_t id1tmp, id2tmp;
-		int mmmSz = 0;
+		std::vector<FASTSFM_LYJ::PairRecord> pairs;
+		pairs.reserve(static_cast<size_t>(matchSz));
+		std::vector<FASTSFM_LYJ::MatchPairRecord> matched;
+		matched.reserve(static_cast<size_t>(matchSz));
 		for (int i = 0; i < matchSz; ++i)
 		{
-			if (matchDatas[i]->orbMatches.size() < 80 || !matchDatas[i]->orbInitialCandidate.valid)
+			const MatchDataTex *match = static_cast<const MatchDataTex *>(_matchDatas[i]);
+			if (match == nullptr)
 				continue;
-			++mmmSz;
-		}
-		relPoseFile << "PairSize " << mmmSz << std::endl;
-		for (int i = 0; i < matchSz; ++i)
-		{
-			uint64_t ind = matchDatas[i]->id;
-			MatchDataAbr::uint64toTwoUint32(ind, id1tmp, id2tmp);
-			auto &ms = allPMs[ind];
-			if (matchDatas[i]->orbMatches.size() < 80 || !matchDatas[i]->orbInitialCandidate.valid)
+			uint32_t id1 = 0, id2 = 0;
+			MatchDataAbr::uint64toTwoUint32(match->id, id1, id2);
+			pairs.push_back({static_cast<int>(id1), static_cast<int>(id2)});
+			if (match->orbMatches.size() < 80 || !match->orbInitialCandidate.valid)
 				continue;
-			auto &init_candidate = matchDatas[i]->orbInitialCandidate;
-			auto &T21 = init_candidate.relative_pose;
-			const char *model_name = init_candidate.model_type == 2 ? "homography" : "essential";
-			relPoseFile << "id1 " << id1tmp << " id2 " << id2tmp << std::endl;
-			relPoseFile << "model " << model_name << std::endl;
-			relPoseFile << "plane "
-						<< init_candidate.plane[0] << " "
-						<< init_candidate.plane[1] << " "
-						<< init_candidate.plane[2] << " "
-						<< init_candidate.plane[3] << std::endl;
-			relPoseFile << "quality "
-						<< init_candidate.inliers << " "
-						<< init_candidate.triangulated_points << " "
-						<< init_candidate.median_parallax_deg << std::endl;
-			relPoseFile << "R " << std::endl;
-			relPoseFile << T21.R << std::endl;
-			relPoseFile << "t " << std::endl;
-			relPoseFile << T21.t << std::endl;
-			for (int k = 0; k < matchDatas[i]->orbMatches.size(); ++k)
+			FASTSFM_LYJ::MatchPairRecord record;
+			record.id1 = static_cast<int>(id1);
+			record.id2 = static_cast<int>(id2);
+			record.model = match->orbInitialCandidate.model_type == 2 ? "homography" : "essential";
+			for (size_t k = 0; k < match->orbMatches.size(); ++k)
 			{
-				if (matchDatas[i]->orbMatchInliers[k] == 0)
+				if (match->orbMatchInliers[k] == 0)
 					continue;
-				const auto &m = matchDatas[i]->orbMatches[k];
-				ms.emplace_back(m.queryIdx, m.trainIdx);
+				record.matches.emplace_back(match->orbMatches[k].queryIdx, match->orbMatches[k].trainIdx);
 			}
-		}
-		relPoseFile.close();
-
-		epipolarFile << "MatchPairSize " << mmmSz << std::endl;
-		for (int i = 0; i < matchSz; ++i)
-		{
-			uint64_t ind = matchDatas[i]->id;
-			MatchDataAbr::uint64toTwoUint32(ind, id1tmp, id2tmp);
-			auto &ms = allPMs[ind];
-			if (matchDatas[i]->orbMatches.size() < 80 || !matchDatas[i]->orbInitialCandidate.valid)
-				continue;
-			const char *model_name = matchDatas[i]->orbInitialCandidate.model_type == 2
-										 ? "homography"
-										 : "essential";
-			epipolarFile << "id1 " << id1tmp << " id2 " << id2tmp << std::endl;
-			epipolarFile << "model " << model_name << std::endl;
-			epipolarFile << "matchSize " << matchDatas[i]->orbMatchInlierCount << std::endl;
-			for (int k = 0; k < matchDatas[i]->orbMatches.size(); ++k)
-			{
-				if (matchDatas[i]->orbMatchInliers[k] == 0)
-					continue;
-				const auto &m = matchDatas[i]->orbMatches[k];
-				epipolarFile << m.queryIdx << " " << m.trainIdx << " ";
-			}
-			epipolarFile << std::endl;
-		}
-		epipolarFile.close();
-
-		// Write pairs.txt for Python feature matching (PairTextVersion 1)
-		{
-			std::ofstream pairsFile((dump_path / "pairs.txt").string());
-			int pairCount = 0;
-			for (int i = 0; i < matchSz; ++i)
-			{
-				if (matchDatas[i] != nullptr)
-				{
-					++pairCount;
-				}
-			}
-			pairsFile << "PairTextVersion 1\n";
-			pairsFile << "FrameSize " << sz << "\n";
-			pairsFile << "PairSize " << pairCount << "\n";
-			for (int i = 0; i < matchSz; ++i)
-			{
-				if (matchDatas[i] == nullptr)
-					continue;
-				uint64_t ind = matchDatas[i]->id;
-				MatchDataAbr::uint64toTwoUint32(ind, id1tmp, id2tmp);
-				pairsFile << "id1 " << id1tmp << " id2 " << id2tmp << "\n";
-			}
-			pairsFile.close();
+			matched.push_back(std::move(record));
 		}
 
-		if (!COMMON_LYJ::recordBin2DWithComImg(dump_dir, comImgs, data2DPoint, data2DLine, data2DEdge))
+		std::string error;
+		if (!FASTSFM_LYJ::writeFeatureBin((dump_path / "features.bin").string(), features, &error) ||
+			!FASTSFM_LYJ::writePairBin((dump_path / "pairs.bin").string(), frameSz, pairs, &error) ||
+			!FASTSFM_LYJ::writeMatchBin((dump_path / "matches.bin").string(), frameSz, matched, &error))
 		{
-			std::cerr << "[dump] failed to write features and matches to " << dump_dir << "\n";
+			std::cerr << "[dump] failed to write stage bins to " << dump_dir << ": " << error << "\n";
 			return;
 		}
-		std::cout << "[dump] wrote filtered features and matches to " << dump_dir << "\n";
+		std::cout << "[dump] wrote stage bins (features/pairs/matches) to " << dump_dir << "\n";
 		double tt = t.elapsed();
 		std::cout << "dump cost: " << tt << " ms" << std::endl;
 	}

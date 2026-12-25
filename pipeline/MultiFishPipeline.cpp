@@ -1,5 +1,6 @@
 #include "ImageCommon/dataTex.h"
 #include "pipeline/MultiFishPipeline.h"
+#include "pipeline/FastSfmPipeline.h"
 #include "tex_data_io.h"
 #include "extractor/extractorTex.h"
 #include "matcher/matcherTex.h"
@@ -34,6 +35,95 @@ using namespace SLAM_LYJ_Tex;
 
 namespace
 {
+    std::vector<FASTSFM_LYJ::FeatureFrameRecord> makeFeatureRecords(
+        const std::vector<MultiFrameDataTex>& frames, bool single_camera, bool use_cam0)
+    {
+        std::vector<FASTSFM_LYJ::FeatureFrameRecord> records(frames.size());
+        for (size_t index = 0; index < frames.size(); ++index)
+        {
+            const MultiFrameDataTex& frame = frames[index];
+            FASTSFM_LYJ::FeatureFrameRecord& record = records[index];
+            record.id = static_cast<int>(index);
+            if (frame.cam)
+            {
+                record.width = frame.cam->wide();
+                record.height = frame.cam->height();
+                record.camera_model = frame.cam->getType() == COMMON_LYJ::FISHEYE ? "fisheye" : "pinhole";
+                record.camera_params = frame.cam->parameters();
+            }
+            record.keypoints.reserve(frame.orbKeypoints.size());
+            for (const cv::KeyPoint& keypoint : frame.orbKeypoints)
+                record.keypoints.push_back(keypoint.pt);
+            char image_name[96];
+            if (single_camera)
+                std::snprintf(image_name, sizeof(image_name), "images/%s/frame_%04d.jpg",
+                              use_cam0 ? "cam0" : "cam1", static_cast<int>(index) + 1);
+            else
+                std::snprintf(image_name, sizeof(image_name), "images/%s/frame_%04d.jpg",
+                              index % 2 == 0 ? "cam0" : "cam1", static_cast<int>(index / 2) + 1);
+            record.image_path = image_name;
+        }
+        return records;
+    }
+
+    std::vector<FASTSFM_LYJ::PoseRecord> makePoseRecords(
+        const std::vector<MultiFrameDataTex>& frames)
+    {
+        std::vector<FASTSFM_LYJ::PoseRecord> records(frames.size());
+        for (size_t index = 0; index < frames.size(); ++index)
+        {
+            const COMMON_LYJ::Pose3D pose = frames[index].getTcw();
+            records[index].id = static_cast<int>(index);
+            records[index].R = pose.getR();
+            records[index].t = pose.gett();
+        }
+        return records;
+    }
+
+    std::vector<FASTSFM_LYJ::PoseRecord> makePoseRecords(
+        const std::vector<FrameDataTex*>& frames)
+    {
+        std::vector<FASTSFM_LYJ::PoseRecord> records(frames.size());
+        for (size_t index = 0; index < frames.size(); ++index)
+        {
+            records[index].id = static_cast<int>(index);
+            if (frames[index] != nullptr)
+            {
+                const COMMON_LYJ::Pose3D pose = frames[index]->getTcw();
+                records[index].R = pose.getR();
+                records[index].t = pose.gett();
+            }
+        }
+        return records;
+    }
+
+    std::vector<FASTSFM_LYJ::MatchPairRecord> makeMatchRecords(
+        const std::vector<MatchDataTex>& matches)
+    {
+        std::vector<FASTSFM_LYJ::MatchPairRecord> records;
+        records.reserve(matches.size());
+        for (const MatchDataTex& match : matches)
+        {
+            if (match.orbMatches.size() < 80 || !match.orbInitialCandidate.valid)
+                continue;
+            uint32_t id1 = 0, id2 = 0;
+            MatchDataAbr::uint64toTwoUint32(match.id, id1, id2);
+            FASTSFM_LYJ::MatchPairRecord record;
+            record.id1 = static_cast<int>(id1);
+            record.id2 = static_cast<int>(id2);
+            record.model = match.orbInitialCandidate.model_type == 2 ? "homography" : "essential";
+            record.matches.reserve(match.orbMatchInlierCount);
+            for (size_t k = 0; k < match.orbMatches.size(); ++k)
+            {
+                if (match.orbMatchInliers[k] == 0)
+                    continue;
+                record.matches.emplace_back(match.orbMatches[k].queryIdx, match.orbMatches[k].trainIdx);
+            }
+            records.push_back(std::move(record));
+        }
+        return records;
+    }
+
     bool readCamera(const fs::path& path, std::vector<double>& params)
     {
         COMMON_LYJ::CameraType model;
@@ -1278,21 +1368,12 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
     {
         std::vector<std::vector<bool>> pair_data;
         if (!processor.generatPairsTex(frame_ptrs, pair_data)) return 1;
-        std::ofstream pairs_file(output / "pairs.txt");
-        if (!pairs_file.is_open()) return 1;
         size_t pair_count = 0;
         for (size_t i = 0; i < pair_data.size(); ++i)
             for (size_t j = i + 1; j < pair_data[i].size(); ++j)
                 if (pair_data[i][j]) ++pair_count;
-        pairs_file << "PairTextVersion 1\n";
-        pairs_file << "FrameSize " << pair_data.size() << "\n";
-        pairs_file << "PairSize " << pair_count << "\n";
-        for (size_t i = 0; i < pair_data.size(); ++i)
-            for (size_t j = i + 1; j < pair_data[i].size(); ++j)
-                if (pair_data[i][j])
-                    pairs_file << "id1 " << i << " id2 " << j << "\n";
         std::cout << "pairs dumped: " << pair_count
-                  << " (frames=" << pair_data.size() << ")\n";
+                  << " (frames=" << pair_data.size() << ", pairs.bin)\n";
         return 0;
     }
 
@@ -1371,6 +1452,8 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
     const auto& desc = frames.front().orbDescriptors;
     std::cout << "[multi-fish] first view: " << desc.rows << " features, descriptor="
               << desc.cols << (desc.type() == CV_8U ? " bytes" : " floats") << "\n";
+    if (!FASTSFM_LYJ::writeFeatureBin((output / "features.bin").string(), makeFeatureRecords(frames, single_camera, use_cam0)))
+        std::cerr << "[multi-fish] failed to write features.bin\n";
     multiFishStageFinished(FASTSFM_LYJ::MultiFishStage::FeatureExtraction, true, "features extracted");
     if (config.pair_test_only)
     {
@@ -1483,14 +1566,11 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
     }
     std::cout << "prior-rotation check: rejected pairs=" << prior_rotation_rejected
               << " (max angle deg=" << config.max_prior_rotation_angle_deg << ")\n";
-    processor.dumpTex(frame_ptrs, match_ptrs);
+    if (!FASTSFM_LYJ::writeMatchBin((output / "matches.bin").string(),
+                                    static_cast<int>(frames.size()), makeMatchRecords(matches)))
+        std::cerr << "[multi-fish] failed to write matches.bin\n";
     multiFishStageFinished(FASTSFM_LYJ::MultiFishStage::Matching, true, "matching finished");
     writeRigInfo(output, tlr, single_camera);
-    if (!writePriorTriangulation(output, frame_ptrs, match_ptrs))
-    {
-        std::cerr << "failed to write prior-pose triangulation output\n";
-        return 1;
-    }
     if (config.prior_only)
     {
         std::cout << "prior-pose triangulation finished; optimization skipped\n";
@@ -1528,44 +1608,14 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
     reconstructor.setArtifactCallback([&](int stage,
                                           const std::vector<FrameDataTex*>& stage_frames,
                                           const std::vector<std::shared_ptr<Landmark>>& stage_landmarks) {
-        std::vector<FrameDataTex> poses(stage_frames.size());
-        for (size_t index = 0; index < stage_frames.size(); ++index)
+        if (stage >= 3 && stage <= 5)
         {
-            if (stage_frames[index] != nullptr)
-                poses[index].Tcw = stage_frames[index]->getTcw();
-        }
-        auto write_poses = [&](const char* name) {
-            SLAM_LYJ_Tex::TexDataIo::writeGlobalPoses(
-                (output / name).string(), poses, "[multi-fish]");
-        };
-        if (stage == 3)
-        {
-            write_poses("globalPoses_init.txt");
-        }
-        else if (stage == 4)
-        {
-            write_poses("globalPoses_rotation.txt");
-        }
-        else if (stage == 5)
-        {
-            write_poses("globalPoses.txt");
-        }
-        else if (stage == 6)
-        {
-            std::ofstream points(output / "pointsBeforeOptimize.txt");
-            if (points.is_open())
-            {
-                points << std::setprecision(17);
-                for (const auto& landmark : stage_landmarks)
-                {
-                    if (landmark && std::isfinite(landmark->position.x) &&
-                        std::isfinite(landmark->position.y) &&
-                        std::isfinite(landmark->position.z))
-                        points << landmark->position.x << " "
-                               << landmark->position.y << " "
-                               << landmark->position.z << "\n";
-                }
-            }
+            const char* name = stage == 3 ? "poses_init.bin"
+                              : stage == 4 ? "poses_rotation.bin"
+                                           : "poses_translation.bin";
+            if (!FASTSFM_LYJ::writePoseBin((output / name).string(),
+                                           makePoseRecords(stage_frames)))
+                std::cerr << "[multi-fish] failed to write " << name << "\n";
         }
         if (callbacks.map_updated)
             callbacks.map_updated(stage_frames, stage_landmarks);
@@ -1575,11 +1625,8 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
     if (config.prior_pose_init)
     {
         // Keep the pre-BA poses for the viewer's "initialisation" layer.
-        std::vector<FrameDataTex> init_poses(frames.size());
-        for (size_t index = 0; index < frames.size(); ++index)
-            init_poses[index].Tcw = frames[index].getTcw();
-        SLAM_LYJ_Tex::TexDataIo::writeGlobalPoses(
-            (output / "globalPoses_init.txt").string(), init_poses, "[multi-fish]");
+        if (!FASTSFM_LYJ::writePoseBin((output / "poses_init.bin").string(), makePoseRecords(frames)))
+            std::cerr << "[multi-fish] failed to write poses_init.bin\n";
     }
     multiFishStageStarted(FASTSFM_LYJ::MultiFishStage::Reconstruction, "reconstruction");
     const bool reconstruct_ok = config.prior_pose_init
@@ -1593,33 +1640,25 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
     }
     multiFishStageFinished(FASTSFM_LYJ::MultiFishStage::Reconstruction, true, "reconstruction finished");
 
-    // Compatibility artifacts for the Qt viewer. These are derived from the
-    // same reconstructed frames/landmarks and do not change the algorithm.
+    // Final-stage artifacts for the Qt viewer.
     {
-        std::vector<FrameDataTex> pose_frames(frames.size());
-        for (size_t index = 0; index < frames.size(); ++index)
-            pose_frames[index].Tcw = frames[index].getTcw();
-        SLAM_LYJ_Tex::TexDataIo::writeGlobalPoses(
-            (output / "globalPoses_triangle_optimized.txt").string(), pose_frames, "[multi-fish]");
-        if (config.prior_pose_init)
-            SLAM_LYJ_Tex::TexDataIo::writeGlobalPoses(
-                (output / "globalPoses.txt").string(), pose_frames, "[multi-fish]");
-
-        std::ofstream points_file(output / "pointsAfterOptimize.txt");
-        if (points_file.is_open())
+        if (!FASTSFM_LYJ::writePoseBin((output / "poses_optimized.bin").string(),
+                                       makePoseRecords(frames)))
+            std::cerr << "[multi-fish] failed to write poses_optimized.bin\n";
+        std::vector<Eigen::Vector3f> points;
+        points.reserve(reconstructor.getLandMarks().size());
+        for (const auto& landmark : reconstructor.getLandMarks())
         {
-            points_file << std::setprecision(17);
-            for (const auto& landmark : reconstructor.getLandMarks())
-            {
-                if (!landmark || !std::isfinite(landmark->position.x) ||
-                    !std::isfinite(landmark->position.y) ||
-                    !std::isfinite(landmark->position.z))
-                    continue;
-                points_file << landmark->position.x << " "
-                            << landmark->position.y << " "
-                            << landmark->position.z << "\n";
-            }
+            if (!landmark || !std::isfinite(landmark->position.x) ||
+                !std::isfinite(landmark->position.y) ||
+                !std::isfinite(landmark->position.z))
+                continue;
+            points.emplace_back(static_cast<float>(landmark->position.x),
+                                static_cast<float>(landmark->position.y),
+                                static_cast<float>(landmark->position.z));
         }
+        if (!FASTSFM_LYJ::writePointBin((output / "points_optimized.bin").string(), points))
+            std::cerr << "[multi-fish] failed to write points_optimized.bin\n";
     }
     if (!writeReconstructionCalibration(output, left_params, right_params, tlr,
                                         frames, loaded_frames, single_camera))
@@ -1632,16 +1671,6 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
         std::cout << "[multi-fish] stop requested after reconstruction\n";
         return 1;
     }
-    const auto post_start = std::chrono::steady_clock::now();
-    if (!writeTriangulatedPoints(output, reconstructor.getLandMarks()))
-    {
-        std::cerr << "failed to write triangulated points to output\n";
-        return 1;
-    }
-    std::cout << "[multi-fish] write landmarks "
-              << std::chrono::duration_cast<std::chrono::milliseconds>(
-                     std::chrono::steady_clock::now() - post_start).count()
-              << " ms\n";
     const auto colmap_start = std::chrono::steady_clock::now();
     const fs::path colmap_output = output / "colmap";
     if (!writeColmapModel(colmap_output, frames, reconstructor.getLandMarks(),

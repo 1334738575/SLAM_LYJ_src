@@ -222,6 +222,8 @@ namespace FASTSFM_LYJ
         std::string camera_model = "pinhole";
         std::vector<double> camera_params;
         std::vector<cv::Point2f> keypoints;
+        // Dataset-relative source image path (filled by the binary stage writer).
+        std::string image_path;
     };
 
     struct PairRecord
@@ -280,6 +282,45 @@ namespace FASTSFM_LYJ
                        std::vector<Eigen::Vector3f> &points,
                        size_t max_points = 0,
                        std::string *error = nullptr);
+
+    // ---------------------------------------------------------------------
+    // Binary stage artifacts used by the UI. Each pipeline stage writes one
+    // self-contained file (features.bin, pairs.bin, matches.bin, poses_*.bin,
+    // points_*.bin) instead of the old text dumps.
+    // ---------------------------------------------------------------------
+    bool writeFeatureBin(const std::string &path,
+                         const std::vector<FeatureFrameRecord> &frames,
+                         std::string *error = nullptr);
+    bool readFeatureBin(const std::string &path,
+                        std::vector<FeatureFrameRecord> &frames,
+                        std::string *error = nullptr);
+
+    bool writePairBin(const std::string &path, int frame_count,
+                      const std::vector<PairRecord> &pairs,
+                      std::string *error = nullptr);
+    bool readPairBin(const std::string &path, PairFileRecord &pairs,
+                     std::string *error = nullptr);
+
+    bool writeMatchBin(const std::string &path, int frame_count,
+                       const std::vector<MatchPairRecord> &pairs,
+                       std::string *error = nullptr);
+    bool readMatchBin(const std::string &path, MatchFileRecord &matches,
+                      std::string *error = nullptr);
+
+    bool writePoseBin(const std::string &path,
+                      const std::vector<PoseRecord> &poses,
+                      std::string *error = nullptr);
+    bool readPoseBin(const std::string &path,
+                     std::vector<PoseRecord> &poses,
+                     std::string *error = nullptr);
+
+    bool writePointBin(const std::string &path,
+                       const std::vector<Eigen::Vector3f> &points,
+                       std::string *error = nullptr);
+    bool readPointBin(const std::string &path,
+                      std::vector<Eigen::Vector3f> &points,
+                      size_t max_points = 0,
+                      std::string *error = nullptr);
 
     // Reads rt_*.txt / 1.stl style datasets without running the pipeline.
     bool readPriorTrajectory(const std::string &dataset_dir,

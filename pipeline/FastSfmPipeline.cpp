@@ -8,6 +8,8 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -2578,6 +2580,412 @@ namespace FASTSFM_LYJ
             points.push_back(point);
             if (max_points > 0 && points.size() >= max_points)
                 break;
+        }
+        return true;
+    }
+
+
+    namespace
+    {
+        constexpr char kStageFeatureMagic[8] = {'F','S','F','E','A','T','0','1'};
+        constexpr char kStagePairMagic[8] = {'F','S','P','A','I','R','0','1'};
+        constexpr char kStageMatchMagic[8] = {'F','S','M','A','T','C','H','1'};
+        constexpr char kStagePoseMagic[8] = {'F','S','P','O','S','E','0','1'};
+        constexpr char kStagePointMagic[8] = {'F','S','P','T','3','D','0','1'};
+        constexpr std::uint32_t kStageBinVersion = 1;
+
+        template <typename T>
+        void writeStagePod(std::ofstream &out, const T &value)
+        {
+            out.write(reinterpret_cast<const char *>(&value), sizeof(T));
+        }
+        template <typename T>
+        bool readStagePod(std::ifstream &in, T &value)
+        {
+            return static_cast<bool>(in.read(reinterpret_cast<char *>(&value), sizeof(T)));
+        }
+        bool writeStageHeader(std::ofstream &out, const char magic[8], const std::string &path,
+                              std::string *error)
+        {
+            if (!out.is_open())
+            {
+                if (error != nullptr) *error = "failed to open binary artifact " + path;
+                return false;
+            }
+            out.write(magic, 8);
+            writeStagePod(out, kStageBinVersion);
+            if (!out)
+            {
+                if (error != nullptr) *error = "failed to write binary artifact " + path;
+                return false;
+            }
+            return true;
+        }
+        bool readStageHeader(std::ifstream &in, const char magic[8], const std::string &path,
+                             std::string *error)
+        {
+            if (!in.is_open())
+            {
+                if (error != nullptr) *error = "failed to open binary artifact " + path;
+                return false;
+            }
+            char got[8] = {};
+            std::uint32_t version = 0;
+            if (!in.read(got, 8) || std::memcmp(got, magic, 8) != 0 ||
+                !readStagePod(in, version) || version != kStageBinVersion)
+            {
+                if (error != nullptr) *error = "invalid binary artifact " + path;
+                return false;
+            }
+            return true;
+        }
+    } // namespace
+
+    bool writeFeatureBin(const std::string &path,
+                         const std::vector<FeatureFrameRecord> &frames,
+                         std::string *error)
+    {
+        std::ofstream out(path, std::ios::binary);
+        if (!writeStageHeader(out, kStageFeatureMagic, path, error)) return false;
+        const std::uint32_t frame_count = static_cast<std::uint32_t>(frames.size());
+        writeStagePod(out, frame_count);
+        for (const FeatureFrameRecord &frame : frames)
+        {
+            const std::int32_t id = frame.id;
+            const std::int32_t width = frame.width;
+            const std::int32_t height = frame.height;
+            const std::uint8_t model = frame.camera_model == "fisheye" ? 1 : 0;
+            const std::uint32_t param_count = static_cast<std::uint32_t>(frame.camera_params.size());
+            const std::uint32_t keypoint_count = static_cast<std::uint32_t>(frame.keypoints.size());
+            writeStagePod(out, id);
+            writeStagePod(out, width);
+            writeStagePod(out, height);
+            writeStagePod(out, model);
+            writeStagePod(out, param_count);
+            if (param_count > 0)
+                out.write(reinterpret_cast<const char *>(frame.camera_params.data()),
+                          static_cast<std::streamsize>(param_count * sizeof(double)));
+            writeStagePod(out, keypoint_count);
+            if (keypoint_count > 0)
+                out.write(reinterpret_cast<const char *>(frame.keypoints.data()),
+                          static_cast<std::streamsize>(keypoint_count * sizeof(cv::Point2f)));
+            const std::uint32_t image_path_size = static_cast<std::uint32_t>(frame.image_path.size());
+            writeStagePod(out, image_path_size);
+            if (image_path_size > 0)
+                out.write(frame.image_path.data(), static_cast<std::streamsize>(image_path_size));
+            if (!out)
+            {
+                if (error != nullptr) *error = "failed to write binary artifact " + path;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool readFeatureBin(const std::string &path,
+                        std::vector<FeatureFrameRecord> &frames,
+                        std::string *error)
+    {
+        frames.clear();
+        std::ifstream in(path, std::ios::binary);
+        if (!readStageHeader(in, kStageFeatureMagic, path, error)) return false;
+        std::uint32_t frame_count = 0;
+        if (!readStagePod(in, frame_count) || frame_count > 10000000u)
+        {
+            if (error != nullptr) *error = "invalid frame count in " + path;
+            return false;
+        }
+        frames.resize(frame_count);
+        for (std::uint32_t i = 0; i < frame_count; ++i)
+        {
+            FeatureFrameRecord &frame = frames[i];
+            std::int32_t id = 0, width = 0, height = 0;
+            std::uint8_t model = 0;
+            std::uint32_t param_count = 0, keypoint_count = 0;
+            if (!readStagePod(in, id) || !readStagePod(in, width) || !readStagePod(in, height) ||
+                !readStagePod(in, model) || !readStagePod(in, param_count) || param_count > 1000u)
+            {
+                if (error != nullptr) *error = "truncated binary artifact " + path;
+                return false;
+            }
+            frame.id = static_cast<int>(id);
+            frame.width = static_cast<int>(width);
+            frame.height = static_cast<int>(height);
+            frame.camera_model = model == 1 ? "fisheye" : "pinhole";
+            frame.camera_params.resize(param_count);
+            if (param_count > 0)
+                in.read(reinterpret_cast<char *>(frame.camera_params.data()),
+                        static_cast<std::streamsize>(param_count * sizeof(double)));
+            if (!readStagePod(in, keypoint_count) || keypoint_count > 100000000u)
+            {
+                if (error != nullptr) *error = "truncated binary artifact " + path;
+                return false;
+            }
+            frame.keypoints.resize(keypoint_count);
+            if (keypoint_count > 0)
+                in.read(reinterpret_cast<char *>(frame.keypoints.data()),
+                        static_cast<std::streamsize>(keypoint_count * sizeof(cv::Point2f)));
+            std::uint32_t image_path_size = 0;
+            if (!readStagePod(in, image_path_size) || image_path_size > 4096u)
+            {
+                if (error != nullptr) *error = "truncated binary artifact " + path;
+                return false;
+            }
+            frame.image_path.resize(image_path_size);
+            if (image_path_size > 0)
+                in.read(frame.image_path.data(), static_cast<std::streamsize>(image_path_size));
+            if (!in)
+            {
+                if (error != nullptr) *error = "truncated binary artifact " + path;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool writePairBin(const std::string &path, int frame_count,
+                      const std::vector<PairRecord> &pairs,
+                      std::string *error)
+    {
+        std::ofstream out(path, std::ios::binary);
+        if (!writeStageHeader(out, kStagePairMagic, path, error)) return false;
+        const std::int32_t frames = frame_count;
+        const std::int32_t count = static_cast<std::int32_t>(pairs.size());
+        writeStagePod(out, frames);
+        writeStagePod(out, count);
+        for (const PairRecord &pair : pairs)
+        {
+            const std::int32_t id1 = pair.id1;
+            const std::int32_t id2 = pair.id2;
+            writeStagePod(out, id1);
+            writeStagePod(out, id2);
+        }
+        if (!out)
+        {
+            if (error != nullptr) *error = "failed to write binary artifact " + path;
+            return false;
+        }
+        return true;
+    }
+
+    bool readPairBin(const std::string &path, PairFileRecord &pairs, std::string *error)
+    {
+        pairs = PairFileRecord{};
+        std::ifstream in(path, std::ios::binary);
+        if (!readStageHeader(in, kStagePairMagic, path, error)) return false;
+        std::int32_t frame_count = 0, pair_count = 0;
+        if (!readStagePod(in, frame_count) || !readStagePod(in, pair_count) ||
+            frame_count < 0 || pair_count < 0)
+        {
+            if (error != nullptr) *error = "invalid binary artifact " + path;
+            return false;
+        }
+        pairs.frame_count = static_cast<int>(frame_count);
+        pairs.pairs.resize(static_cast<size_t>(pair_count));
+        for (PairRecord &pair : pairs.pairs)
+        {
+            std::int32_t id1 = 0, id2 = 0;
+            if (!readStagePod(in, id1) || !readStagePod(in, id2))
+            {
+                if (error != nullptr) *error = "truncated binary artifact " + path;
+                return false;
+            }
+            pair.id1 = static_cast<int>(id1);
+            pair.id2 = static_cast<int>(id2);
+        }
+        pairs.buildMatrix();
+        return true;
+    }
+
+    bool writeMatchBin(const std::string &path, int frame_count,
+                       const std::vector<MatchPairRecord> &pairs,
+                       std::string *error)
+    {
+        std::ofstream out(path, std::ios::binary);
+        if (!writeStageHeader(out, kStageMatchMagic, path, error)) return false;
+        const std::int32_t frames = frame_count;
+        const std::int32_t count = static_cast<std::int32_t>(pairs.size());
+        writeStagePod(out, frames);
+        writeStagePod(out, count);
+        for (const MatchPairRecord &pair : pairs)
+        {
+            const std::int32_t id1 = pair.id1;
+            const std::int32_t id2 = pair.id2;
+            const std::uint8_t model = pair.model == "homography" ? 1 : 0;
+            const std::uint32_t match_count = static_cast<std::uint32_t>(pair.matches.size());
+            writeStagePod(out, id1);
+            writeStagePod(out, id2);
+            writeStagePod(out, model);
+            writeStagePod(out, match_count);
+            for (const auto &match : pair.matches)
+            {
+                const std::int32_t query = match.first;
+                const std::int32_t train = match.second;
+                writeStagePod(out, query);
+                writeStagePod(out, train);
+            }
+            if (!out)
+            {
+                if (error != nullptr) *error = "failed to write binary artifact " + path;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool readMatchBin(const std::string &path, MatchFileRecord &matches, std::string *error)
+    {
+        matches = MatchFileRecord{};
+        std::ifstream in(path, std::ios::binary);
+        if (!readStageHeader(in, kStageMatchMagic, path, error)) return false;
+        std::int32_t frame_count = 0, pair_count = 0;
+        if (!readStagePod(in, frame_count) || !readStagePod(in, pair_count) ||
+            frame_count < 0 || pair_count < 0)
+        {
+            if (error != nullptr) *error = "invalid binary artifact " + path;
+            return false;
+        }
+        matches.frame_count = static_cast<int>(frame_count);
+        matches.pairs.resize(static_cast<size_t>(pair_count));
+        for (MatchPairRecord &pair : matches.pairs)
+        {
+            std::int32_t id1 = 0, id2 = 0;
+            std::uint8_t model = 0;
+            std::uint32_t match_count = 0;
+            if (!readStagePod(in, id1) || !readStagePod(in, id2) || !readStagePod(in, model) ||
+                !readStagePod(in, match_count) || match_count > 100000000u)
+            {
+                if (error != nullptr) *error = "truncated binary artifact " + path;
+                return false;
+            }
+            pair.id1 = static_cast<int>(id1);
+            pair.id2 = static_cast<int>(id2);
+            pair.model = model == 1 ? "homography" : "essential";
+            pair.matches.resize(match_count);
+            for (auto &match : pair.matches)
+            {
+                std::int32_t query = 0, train = 0;
+                if (!readStagePod(in, query) || !readStagePod(in, train))
+                {
+                    if (error != nullptr) *error = "truncated binary artifact " + path;
+                    return false;
+                }
+                match = std::make_pair(static_cast<int>(query), static_cast<int>(train));
+            }
+        }
+        return true;
+    }
+
+    bool writePoseBin(const std::string &path, const std::vector<PoseRecord> &poses,
+                      std::string *error)
+    {
+        std::ofstream out(path, std::ios::binary);
+        if (!writeStageHeader(out, kStagePoseMagic, path, error)) return false;
+        const std::int32_t count = static_cast<std::int32_t>(poses.size());
+        writeStagePod(out, count);
+        for (const PoseRecord &pose : poses)
+        {
+            const std::int32_t id = pose.id;
+            double r[9];
+            for (int row = 0; row < 3; ++row)
+                for (int col = 0; col < 3; ++col)
+                    r[row * 3 + col] = pose.R(row, col);
+            double t[3] = {pose.t.x(), pose.t.y(), pose.t.z()};
+            writeStagePod(out, id);
+            out.write(reinterpret_cast<const char *>(r), sizeof(r));
+            out.write(reinterpret_cast<const char *>(t), sizeof(t));
+        }
+        if (!out)
+        {
+            if (error != nullptr) *error = "failed to write binary artifact " + path;
+            return false;
+        }
+        return true;
+    }
+
+    bool readPoseBin(const std::string &path, std::vector<PoseRecord> &poses, std::string *error)
+    {
+        poses.clear();
+        std::ifstream in(path, std::ios::binary);
+        if (!readStageHeader(in, kStagePoseMagic, path, error)) return false;
+        std::int32_t count = 0;
+        if (!readStagePod(in, count) || count < 0)
+        {
+            if (error != nullptr) *error = "invalid binary artifact " + path;
+            return false;
+        }
+        poses.resize(static_cast<size_t>(count));
+        for (PoseRecord &pose : poses)
+        {
+            std::int32_t id = 0;
+            double r[9] = {};
+            double t[3] = {};
+            if (!readStagePod(in, id) ||
+                !in.read(reinterpret_cast<char *>(r), sizeof(r)) ||
+                !in.read(reinterpret_cast<char *>(t), sizeof(t)))
+            {
+                if (error != nullptr) *error = "truncated binary artifact " + path;
+                return false;
+            }
+            pose.id = static_cast<int>(id);
+            for (int row = 0; row < 3; ++row)
+                for (int col = 0; col < 3; ++col)
+                    pose.R(row, col) = r[row * 3 + col];
+            pose.t = Eigen::Vector3d(t[0], t[1], t[2]);
+        }
+        return true;
+    }
+
+    bool writePointBin(const std::string &path, const std::vector<Eigen::Vector3f> &points,
+                       std::string *error)
+    {
+        std::ofstream out(path, std::ios::binary);
+        if (!writeStageHeader(out, kStagePointMagic, path, error)) return false;
+        const std::int32_t count = static_cast<std::int32_t>(points.size());
+        writeStagePod(out, count);
+        for (const Eigen::Vector3f &point : points)
+        {
+            const float xyz[3] = {point.x(), point.y(), point.z()};
+            out.write(reinterpret_cast<const char *>(xyz), sizeof(xyz));
+        }
+        if (!out)
+        {
+            if (error != nullptr) *error = "failed to write binary artifact " + path;
+            return false;
+        }
+        return true;
+    }
+
+    bool readPointBin(const std::string &path, std::vector<Eigen::Vector3f> &points,
+                      size_t max_points, std::string *error)
+    {
+        points.clear();
+        std::ifstream in(path, std::ios::binary);
+        if (!readStageHeader(in, kStagePointMagic, path, error)) return false;
+        std::int32_t count = 0;
+        if (!readStagePod(in, count) || count < 0)
+        {
+            if (error != nullptr) *error = "invalid binary artifact " + path;
+            return false;
+        }
+        points.reserve(max_points > 0 ? std::min<size_t>(static_cast<size_t>(count), max_points)
+                                      : static_cast<size_t>(count));
+        for (std::int32_t i = 0; i < count; ++i)
+        {
+            float xyz[3] = {};
+            if (!in.read(reinterpret_cast<char *>(xyz), sizeof(xyz)))
+            {
+                if (error != nullptr) *error = "truncated binary artifact " + path;
+                return false;
+            }
+            if (max_points > 0 && points.size() >= max_points)
+            {
+                in.seekg(0, std::ios::end);
+                break;
+            }
+            const Eigen::Vector3f point(xyz[0], xyz[1], xyz[2]);
+            if (point.allFinite())
+                points.push_back(point);
         }
         return true;
     }
