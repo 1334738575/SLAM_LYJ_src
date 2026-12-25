@@ -6,6 +6,9 @@
 #include "ImageCommon/TexCorrespondGraph.h"
 #include "keydrive/Optimizer/optimizerAbr.h"
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -24,6 +27,7 @@
 #include <thread>
 
 #include "common/Timer.h"
+#include "common/ThreadPool.h"
 #include "base/Triangler.h"
 
 using namespace SLAM_LYJ_Abstract;
@@ -247,68 +251,6 @@ namespace SLAM_LYJ_Tex
             }
         }
         return valid_observations >= 2 && best_cos <= max_allowed_cos;
-    }
-
-    static cv::Vec3b sampleKeypointColor(
-        const FrameDataTex& frame,
-        int keypoint_id,
-        std::vector<std::pair<const COMMON_LYJ::CompressedImage*, cv::Mat>>& image_cache)
-    {
-        if (frame.comImg == nullptr ||
-            keypoint_id < 0 ||
-            keypoint_id >= static_cast<int>(frame.orbKeypoints.size()))
-        {
-            return cv::Vec3b(255, 255, 255);
-        }
-
-        // Bounded FIFO cache. Landmark tracks are discovered in ascending
-        // first-observation order, so the oldest decompressed image is the
-        // one least likely to be needed again. Without the cap, large runs
-        // would hold every decompressed image (~25 MB each) at once.
-        constexpr size_t kMaxCachedImages = 8;
-        cv::Mat* image_ptr = nullptr;
-        for (auto& entry : image_cache)
-        {
-            if (entry.first == frame.comImg)
-            {
-                image_ptr = &entry.second;
-                break;
-            }
-        }
-        if (image_ptr == nullptr)
-        {
-            image_cache.emplace_back(frame.comImg, cv::Mat());
-            try
-            {
-                frame.comImg->decompressCVMat(image_cache.back().second);
-            }
-            catch (const std::exception&)
-            {
-                image_cache.back().second.release();
-            }
-            while (image_cache.size() > kMaxCachedImages)
-                image_cache.erase(image_cache.begin());
-            image_ptr = &image_cache.back().second;
-        }
-        cv::Mat& image = *image_ptr;
-        if (image.empty())
-        {
-            return cv::Vec3b(255, 255, 255);
-        }
-
-        const cv::Point2f& uv = frame.orbKeypoints[keypoint_id].pt;
-        const int x = std::max(0, std::min(image.cols - 1, static_cast<int>(std::round(uv.x))));
-        const int y = std::max(0, std::min(image.rows - 1, static_cast<int>(std::round(uv.y))));
-        if (image.type() == CV_8UC3)
-        {
-            return image.at<cv::Vec3b>(y, x);
-        }
-        if (image.type() == CV_8UC1)
-        {
-            const unsigned char gray = image.at<unsigned char>(y, x);
-            return cv::Vec3b(gray, gray, gray);
-        }
-        return cv::Vec3b(255, 255, 255);
     }
 
     struct InitialPairTriangulationStats
@@ -1035,96 +977,154 @@ namespace SLAM_LYJ_Tex
         return moved;
     }
 
-    static int reconstructSparseLandmarksFromFastMapTracks(
-        std::vector<FrameDataTex*>& frames,
-        const std::vector<FastMapTrack>& tracks,
-        std::vector<std::shared_ptr<Landmark>>& landmarks)
+    namespace
     {
-        constexpr double kMinTriangulationAngleDeg = 1.5;
-        constexpr double kMaxReprojectionSqError = 4.0;
-        landmarks.clear();
-        for (FrameDataTex* frame : frames)
+        constexpr int kMaxLandmarksPerFastMapTrack = 3;
+        constexpr int kLongTrackObservationThreshold = 32;
+        constexpr int kLongTrackAnchorCount = 32;
+
+        struct SparseTrackLandmarkCandidate
         {
-            if (frame != nullptr)
-            {
-                frame->keypoint_to_landmark.assign(frame->orbKeypoints.size(), -1);
-            }
-        }
+            cv::Point3d point;
+            std::vector<std::pair<int, int>> observations;
+        };
 
-        // Decompressed-image cache for color sampling, owned by this call so
-        // it is released when triangulation finishes instead of living in a
-        // static cache until process exit. sampleKeypointColor bounds it to
-        // a few images so huge runs never hold all frames decompressed.
-        std::vector<std::pair<const COMMON_LYJ::CompressedImage*, cv::Mat>> image_cache;
-
-        int added = 0;
-        // Repeated-texture tracks can mix observations of several distinct
-        // 3D points; allow up to three landmarks per track so one feature
-        // point may belong to at most three map points.
-        constexpr int kMaxLandmarksPerTrack = 3;
-        constexpr double kDuplicatePointDistance = 0.01;
-        for (const FastMapTrack& track : tracks)
+        struct SparseTrackTriangulation
         {
-            if (track.observations.size() < 2)
-            {
-                continue;
-            }
+            std::array<SparseTrackLandmarkCandidate, kMaxLandmarksPerFastMapTrack> landmarks;
+            int count = 0;
+        };
 
-            std::vector<cv::Point3d> track_landmark_points;
-            track_landmark_points.reserve(kMaxLandmarksPerTrack);
-            for (int pass = 0; pass < kMaxLandmarksPerTrack; ++pass)
-            {
-            cv::Point3d best_point(
-                std::numeric_limits<double>::quiet_NaN(),
-                std::numeric_limits<double>::quiet_NaN(),
-                std::numeric_limits<double>::quiet_NaN());
-            std::vector<std::pair<int, int>> best_observations;
-            int best_inlier_count = 0;
-            double best_cos = 1.0;
-            double best_total_error = std::numeric_limits<double>::infinity();
+        SparseTrackTriangulation triangulateFastMapTrack(
+            const std::vector<FrameDataTex*>& frames,
+            const FastMapTrack& track,
+            bool accelerate_long_tracks)
+        {
+            constexpr double kMinTriangulationAngleDeg = 1.5;
+            constexpr double kMaxReprojectionSqError = 4.0;
+            constexpr double kDuplicatePointDistance = 0.01;
 
-            for (int i = 0; i < static_cast<int>(track.observations.size()); ++i)
+            SparseTrackTriangulation result;
+            std::vector<int> usable;
+            usable.reserve(track.observations.size());
+            for (int index = 0; index < static_cast<int>(track.observations.size()); ++index)
             {
-                const FastMapTrackObservation& obs_a = track.observations[i];
-                if (obs_a.view_id < 0 ||
-                    obs_a.view_id >= static_cast<int>(frames.size()) ||
-                    frames[obs_a.view_id] == nullptr ||
-                    !frames[obs_a.view_id]->registered)
+                const FastMapTrackObservation& observation = track.observations[static_cast<size_t>(index)];
+                if (observation.view_id < 0 ||
+                    observation.view_id >= static_cast<int>(frames.size()) ||
+                    frames[static_cast<size_t>(observation.view_id)] == nullptr ||
+                    !frames[static_cast<size_t>(observation.view_id)]->registered)
                 {
                     continue;
                 }
+                usable.push_back(index);
+            }
+            if (usable.size() < 2)
+                return result;
 
-                for (int j = i + 1; j < static_cast<int>(track.observations.size()); ++j)
+            // Cache the effective multi-camera poses once per observation instead
+            // of recomputing getTcw() for every candidate pair and reprojection.
+            std::vector<COMMON_LYJ::Pose3D> poses;
+            poses.reserve(usable.size());
+            for (int observation_index : usable)
+            {
+                const int view_id = track.observations[static_cast<size_t>(observation_index)].view_id;
+                poses.push_back(frames[static_cast<size_t>(view_id)]->getTcw());
+            }
+
+            // Enumerating all C(n,2) pairs is inexpensive for short tracks and
+            // stays the default exact behavior. Long tracks dominate the cubic
+            // reprojection cost, so the optional accelerator probes evenly
+            // spread anchor observations instead.
+            const bool accelerate =
+                accelerate_long_tracks &&
+                static_cast<int>(usable.size()) > kLongTrackObservationThreshold;
+            std::vector<std::pair<int, int>> candidate_pairs;
+            if (!accelerate)
+            {
+                candidate_pairs.reserve(usable.size() * (usable.size() - 1) / 2);
+                for (size_t a = 0; a < usable.size(); ++a)
                 {
-                    const FastMapTrackObservation& obs_b = track.observations[j];
-                    if (obs_b.view_id < 0 ||
-                        obs_b.view_id >= static_cast<int>(frames.size()) ||
-                        frames[obs_b.view_id] == nullptr ||
-                        !frames[obs_b.view_id]->registered)
-                    {
-                        continue;
-                    }
+                    for (size_t b = a + 1; b < usable.size(); ++b)
+                        candidate_pairs.emplace_back(static_cast<int>(a), static_cast<int>(b));
+                }
+            }
+            else
+            {
+                // Triangulation benefits from a wide baseline; sample anchors
+                // evenly in temporal (view-id) order so the probes cover the
+                // whole track instead of only its first few observations.
+                std::vector<int> by_view(usable.size());
+                for (size_t index = 0; index < by_view.size(); ++index)
+                    by_view[index] = static_cast<int>(index);
+                std::sort(by_view.begin(), by_view.end(), [&](int a, int b) {
+                    return track.observations[static_cast<size_t>(usable[static_cast<size_t>(a)])].view_id <
+                           track.observations[static_cast<size_t>(usable[static_cast<size_t>(b)])].view_id;
+                });
+                const int anchor_count = std::min<int>(kLongTrackAnchorCount,
+                                                       static_cast<int>(by_view.size()));
+                std::vector<int> anchors;
+                anchors.reserve(static_cast<size_t>(anchor_count));
+                for (int anchor = 0; anchor < anchor_count; ++anchor)
+                {
+                    const size_t position = anchor_count > 1
+                        ? static_cast<size_t>(static_cast<long long>(anchor) *
+                                              (static_cast<long long>(by_view.size()) - 1) /
+                                              (anchor_count - 1))
+                        : 0;
+                    anchors.push_back(by_view[position]);
+                }
+                std::sort(anchors.begin(), anchors.end());
+                candidate_pairs.reserve(static_cast<size_t>(anchor_count) *
+                                        static_cast<size_t>(anchor_count - 1) / 2);
+                for (int a = 0; a < anchor_count; ++a)
+                {
+                    for (int b = a + 1; b < anchor_count; ++b)
+                        candidate_pairs.emplace_back(anchors[static_cast<size_t>(a)],
+                                                     anchors[static_cast<size_t>(b)]);
+                }
+            }
 
-                    const FrameDataTex* frame_a = frames[obs_a.view_id];
-                    const FrameDataTex* frame_b = frames[obs_b.view_id];
+            std::vector<cv::Point3d> track_landmark_points;
+            track_landmark_points.reserve(kMaxLandmarksPerFastMapTrack);
+            for (int pass = 0; pass < kMaxLandmarksPerFastMapTrack; ++pass)
+            {
+                cv::Point3d best_point(
+                    std::numeric_limits<double>::quiet_NaN(),
+                    std::numeric_limits<double>::quiet_NaN(),
+                    std::numeric_limits<double>::quiet_NaN());
+                std::vector<std::pair<int, int>> best_observations;
+                int best_inlier_count = 0;
+                double best_cos = 1.0;
+                double best_total_error = std::numeric_limits<double>::infinity();
+
+                for (const auto& pair : candidate_pairs)
+                {
+                    const int usable_a = pair.first;
+                    const int usable_b = pair.second;
+                    const FastMapTrackObservation& obs_a =
+                        track.observations[static_cast<size_t>(usable[static_cast<size_t>(usable_a)])];
+                    const FastMapTrackObservation& obs_b =
+                        track.observations[static_cast<size_t>(usable[static_cast<size_t>(usable_b)])];
+                    FrameDataTex* frame_a = frames[static_cast<size_t>(obs_a.view_id)];
+                    FrameDataTex* frame_b = frames[static_cast<size_t>(obs_b.view_id)];
                     const cv::Point3d point = triangulatePair(
-                        *frame_a->cam, frame_a->getTcw(), frame_a->orbKeypoints[obs_a.keypoint_id].pt,
-                        *frame_b->cam, frame_b->getTcw(), frame_b->orbKeypoints[obs_b.keypoint_id].pt);
+                        *frame_a->cam, poses[static_cast<size_t>(usable_a)],
+                        frame_a->orbKeypoints[static_cast<size_t>(obs_a.keypoint_id)].pt,
+                        *frame_b->cam, poses[static_cast<size_t>(usable_b)],
+                        frame_b->orbKeypoints[static_cast<size_t>(obs_b.keypoint_id)].pt);
                     if (!isFinitePoint(point) ||
-                        !hasPositiveDepth(frames[obs_a.view_id]->getTcw(), point, frames[obs_a.view_id]->cam.get()) ||
-                        !hasPositiveDepth(frames[obs_b.view_id]->getTcw(), point, frames[obs_b.view_id]->cam.get()))
+                        !hasPositiveDepth(poses[static_cast<size_t>(usable_a)], point, frame_a->cam.get()) ||
+                        !hasPositiveDepth(poses[static_cast<size_t>(usable_b)], point, frame_b->cam.get()))
                     {
                         continue;
                     }
 
                     const double pair_cos = triangulationParallaxCosine(
-                        frames[obs_a.view_id]->getTcw(),
-                        frames[obs_b.view_id]->getTcw(),
-                        point);
+                        poses[static_cast<size_t>(usable_a)],
+                        poses[static_cast<size_t>(usable_b)], point);
                     if (pair_cos > std::cos(kMinTriangulationAngleDeg * CV_PI / 180.0))
-                    {
                         continue;
-                    }
 
                     // Skip triangulations that reproduce a landmark already
                     // created for this track in an earlier pass.
@@ -1140,40 +1140,27 @@ namespace SLAM_LYJ_Tex
                         }
                     }
                     if (duplicate_point)
-                    {
                         continue;
-                    }
 
                     std::vector<std::pair<int, int>> kept_observations;
                     double total_error = 0.0;
-                    for (const FastMapTrackObservation& observation : track.observations)
+                    for (size_t usable_index = 0; usable_index < usable.size(); ++usable_index)
                     {
-                        if (observation.view_id < 0 ||
-                            observation.view_id >= static_cast<int>(frames.size()) ||
-                            frames[observation.view_id] == nullptr ||
-                            !frames[observation.view_id]->registered)
-                        {
-                            continue;
-                        }
-
+                        const FastMapTrackObservation& observation =
+                            track.observations[static_cast<size_t>(usable[usable_index])];
+                        FrameDataTex* frame = frames[static_cast<size_t>(observation.view_id)];
                         const double error = reprojectionError(
-                            *frames[observation.view_id]->cam,
-                            frames[observation.view_id]->getTcw(),
-                            point,
-                            frames[observation.view_id]->orbKeypoints[observation.keypoint_id].pt);
+                            *frame->cam, poses[usable_index], point,
+                            frame->orbKeypoints[static_cast<size_t>(observation.keypoint_id)].pt);
                         if (!std::isfinite(error) || error > kMaxReprojectionSqError)
-                        {
                             continue;
-                        }
 
                         kept_observations.emplace_back(observation.view_id, observation.keypoint_id);
                         total_error += error;
                     }
 
                     if (static_cast<int>(kept_observations.size()) < 2)
-                    {
                         continue;
-                    }
 
                     const bool better_candidate =
                         static_cast<int>(kept_observations.size()) > best_inlier_count ||
@@ -1182,9 +1169,7 @@ namespace SLAM_LYJ_Tex
                             std::abs(pair_cos - best_cos) < 1e-9 &&
                             total_error < best_total_error);
                     if (!better_candidate)
-                    {
                         continue;
-                    }
 
                     best_point = point;
                     best_observations.swap(kept_observations);
@@ -1192,38 +1177,183 @@ namespace SLAM_LYJ_Tex
                     best_cos = pair_cos;
                     best_total_error = total_error;
                 }
-            }
 
-            if (!isFinitePoint(best_point) || best_inlier_count < 3)
-            {
-                break;  // no further landmarks for this track
-            }
+                if (!isFinitePoint(best_point) || best_inlier_count < 3)
+                    break;  // no further landmarks for this track
 
-            auto landmark = std::make_shared<Landmark>();
-            landmark->id = static_cast<int64_t>(landmarks.size());
-            landmark->position = best_point;
-            landmark->color = sampleKeypointColor(*frames[best_observations.front().first], best_observations.front().second, image_cache);
-            landmark->observations = best_observations;
-            for (const auto& observation : landmark->observations)
+                SparseTrackLandmarkCandidate& candidate =
+                    result.landmarks[static_cast<size_t>(result.count)];
+                candidate.point = best_point;
+                candidate.observations = std::move(best_observations);
+                ++result.count;
+                track_landmark_points.push_back(best_point);
+            }
+            return result;
+        }
+    }
+
+    static int reconstructSparseLandmarksFromFastMapTracks(
+        std::vector<FrameDataTex*>& frames,
+        const std::vector<FastMapTrack>& tracks,
+        std::vector<std::shared_ptr<Landmark>>& landmarks,
+        bool fast_long_track_triangulation)
+    {
+        const auto start_time = std::chrono::steady_clock::now();
+        landmarks.clear();
+        for (FrameDataTex* frame : frames)
+        {
+            if (frame != nullptr)
             {
-                if (observation.first >= 0 &&
-                    observation.first < static_cast<int>(frames.size()) &&
-                    frames[observation.first] != nullptr &&
-                    observation.second >= 0 &&
-                    observation.second < static_cast<int>(frames[observation.first]->keypoint_to_landmark.size()) &&
-                    frames[observation.first]->keypoint_to_landmark[observation.second] < 0)
+                frame->keypoint_to_landmark.assign(frame->orbKeypoints.size(), -1);
+            }
+        }
+        const size_t track_count = tracks.size();
+        if (track_count == 0)
+            return 0;
+
+        // Tracks are independent until the keypoint-to-landmark map and the
+        // landmark id order are committed. Each worker grabs the next track
+        // dynamically because long tracks have much higher cost than short ones.
+        std::vector<SparseTrackTriangulation> track_results(track_count);
+        COMMON_LYJ::ThreadPool pool(0);
+        const int worker_count = std::max(1, pool.currentThreadNum());
+        std::atomic<size_t> next_track{0};
+        const bool accelerate_long_tracks = fast_long_track_triangulation;
+        auto triangulate_track = [&]() {
+            for (;;)
+            {
+                const size_t track_index = next_track.fetch_add(1, std::memory_order_relaxed);
+                if (track_index >= track_count)
+                    break;
+                track_results[track_index] =
+                    triangulateFastMapTrack(frames, tracks[track_index], accelerate_long_tracks);
+            }
+        };
+        for (int worker = 0; worker < worker_count; ++worker)
+            pool.addTask(triangulate_track);
+        pool.finish();
+        const auto candidates_done = std::chrono::steady_clock::now();
+
+        // Commit candidates in the original track order so landmark ids and
+        // first-landmark-wins keypoint mappings stay deterministic. Colors are
+        // sampled afterwards: group requests by source view and decode each
+        // JPEG at most once per view instead of thrashing a small FIFO cache.
+        struct ColorRequest
+        {
+            int keypoint_id = -1;
+            Landmark* landmark = nullptr;
+        };
+        std::vector<std::vector<ColorRequest>> color_requests(frames.size());
+        int added = 0;
+        for (size_t track_index = 0; track_index < track_count; ++track_index)
+        {
+            const SparseTrackTriangulation& track_result = track_results[track_index];
+            for (int candidate_index = 0; candidate_index < track_result.count; ++candidate_index)
+            {
+                const SparseTrackLandmarkCandidate& candidate =
+                    track_result.landmarks[static_cast<size_t>(candidate_index)];
+                auto landmark = std::make_shared<Landmark>();
+                landmark->id = static_cast<int64_t>(landmarks.size());
+                landmark->position = candidate.point;
+                landmark->observations = candidate.observations;
+                if (!candidate.observations.empty())
                 {
-                    // First landmark wins the keypoint mapping; a keypoint
-                    // may still be observed by up to three landmarks.
-                    frames[observation.first]->keypoint_to_landmark[observation.second] = static_cast<int>(landmark->id);
+                    const auto& first = candidate.observations.front();
+                    if (first.first >= 0 && first.first < static_cast<int>(frames.size()) &&
+                        frames[static_cast<size_t>(first.first)] != nullptr &&
+                        frames[static_cast<size_t>(first.first)]->comImg != nullptr)
+                    {
+                        color_requests[static_cast<size_t>(first.first)].push_back(
+                            { first.second, landmark.get() });
+                    }
                 }
-            }
-            landmarks.push_back(std::move(landmark));
-            track_landmark_points.push_back(best_point);
-            ++added;
+                for (const auto& observation : landmark->observations)
+                {
+                    if (observation.first >= 0 &&
+                        observation.first < static_cast<int>(frames.size()) &&
+                        frames[static_cast<size_t>(observation.first)] != nullptr &&
+                        observation.second >= 0 &&
+                        observation.second < static_cast<int>(
+                            frames[static_cast<size_t>(observation.first)]->keypoint_to_landmark.size()) &&
+                        frames[static_cast<size_t>(observation.first)]
+                                ->keypoint_to_landmark[static_cast<size_t>(observation.second)] < 0)
+                    {
+                        // First landmark wins the keypoint mapping; a keypoint
+                        // may still be observed by up to three landmarks.
+                        frames[static_cast<size_t>(observation.first)]
+                            ->keypoint_to_landmark[static_cast<size_t>(observation.second)] =
+                            static_cast<int>(landmark->id);
+                    }
+                }
+                landmarks.push_back(std::move(landmark));
+                ++added;
             }
         }
 
+        const auto commit_done = std::chrono::steady_clock::now();
+        std::atomic<size_t> next_color_view{0};
+        auto sample_colors = [&]() {
+            cv::Mat image;
+            for (;;)
+            {
+                const size_t view_id = next_color_view.fetch_add(1, std::memory_order_relaxed);
+                if (view_id >= frames.size())
+                    break;
+                const std::vector<ColorRequest>& requests = color_requests[view_id];
+                if (requests.empty())
+                    continue;
+                FrameDataTex* frame = frames[view_id];
+                if (frame == nullptr || frame->comImg == nullptr)
+                    continue;
+                try
+                {
+                    frame->comImg->decompressCVMat(image);
+                }
+                catch (const std::exception&)
+                {
+                    image.release();
+                    continue;
+                }
+                if (image.empty())
+                    continue;
+
+                for (const ColorRequest& request : requests)
+                {
+                    if (request.landmark == nullptr || request.keypoint_id < 0 ||
+                        request.keypoint_id >= static_cast<int>(frame->orbKeypoints.size()))
+                    {
+                        continue;
+                    }
+                    const cv::Point2f& uv = frame->orbKeypoints[static_cast<size_t>(request.keypoint_id)].pt;
+                    const int x = std::max(0, std::min(image.cols - 1, static_cast<int>(std::round(uv.x))));
+                    const int y = std::max(0, std::min(image.rows - 1, static_cast<int>(std::round(uv.y))));
+                    if (image.type() == CV_8UC3)
+                        request.landmark->color = image.at<cv::Vec3b>(y, x);
+                    else if (image.type() == CV_8UC1)
+                    {
+                        const unsigned char gray = image.at<unsigned char>(y, x);
+                        request.landmark->color = cv::Vec3b(gray, gray, gray);
+                    }
+                }
+            }
+        };
+        for (int worker = 0; worker < worker_count; ++worker)
+            pool.addTask(sample_colors);
+        pool.finish();
+        const auto finished = std::chrono::steady_clock::now();
+        const auto candidate_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            candidates_done - start_time).count();
+        const auto commit_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            commit_done - candidates_done).count();
+        const auto color_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            finished - commit_done).count();
+        std::cout << "[triangulation] tracks=" << track_count
+                  << ", landmarks=" << added
+                  << ", workers=" << worker_count
+                  << ", long_track_fast=" << (accelerate_long_tracks ? "on" : "off")
+                  << ", candidates_ms=" << candidate_ms
+                  << ", commit_ms=" << commit_ms
+                  << ", color_ms=" << color_ms << std::endl;
         return added;
     }
 
@@ -1423,7 +1553,7 @@ namespace SLAM_LYJ_Tex
         if (stopRequested())
             return false;
         const int triangulated_landmarks =
-            reconstructSparseLandmarksFromFastMapTracks(frameDatas, tracks, landmarks_);
+            reconstructSparseLandmarksFromFastMapTracks(frameDatas, tracks, landmarks_, fast_long_track_triangulation_);
         if (triangulated_landmarks <= 0 || landmarks_.empty())
         {
             std::cout << "[reconstruct-relative-pose] triangulation-failed\n";
@@ -1557,7 +1687,7 @@ namespace SLAM_LYJ_Tex
                   << OPTIMIZE_KEY_LYJ::processPrivateMemoryMiB() << "\n";
 
         const int triangulated_landmarks =
-            reconstructSparseLandmarksFromFastMapTracks(frameDatas, tracks, landmarks_);
+            reconstructSparseLandmarksFromFastMapTracks(frameDatas, tracks, landmarks_, fast_long_track_triangulation_);
         if (triangulated_landmarks <= 0 || landmarks_.empty())
         {
             std::cout << "[prior-pose-recon] triangulation-failed\n";

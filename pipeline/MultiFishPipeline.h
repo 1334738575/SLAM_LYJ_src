@@ -25,6 +25,7 @@ namespace FASTSFM_LYJ
         std::string camera = "both"; // cam0, cam1, both
         bool prior_pose_init = false;
         bool prior_only = false;
+        bool fast_long_track_triangulation = false; // approximate candidate pairs for long tracks
         bool optimize_rig_extrinsics = false;
         bool dump_pairs_only = false;
         bool undistort_only = false;

@@ -28,6 +28,9 @@ namespace SLAM_LYJ_Tex
 		void setStopCallback(std::function<bool()> callback) { stop_callback_ = std::move(callback); }
 		void setFastMap(bool enabled) { fastmap_ = enabled; }
 		void setOptimizeRigExtrinsics(bool enabled) { optimize_rig_extrinsics_ = enabled; }
+		// Optional approximate triangulation for tracks with many observations.
+		// Short tracks keep the exact exhaustive pair search.
+		void setFastLongTrackTriangulation(bool enabled) { fast_long_track_triangulation_ = enabled; }
 		bool globalOptimizeOnly(
 			const std::vector<FrameDataTexAbr*>& _frameDatas,
 			const std::vector<MatchDataTexAbr*>& _matchDatas);
@@ -64,6 +67,7 @@ namespace SLAM_LYJ_Tex
 		ArtifactCallback artifact_callback_;
 		bool fastmap_ = false;
 		bool optimize_rig_extrinsics_ = false;
+		bool fast_long_track_triangulation_ = false;
 		std::function<bool()> stop_callback_;
 		void notifyStage(int stage, const char* name)
 		{

@@ -1169,22 +1169,35 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
         char name[32];
         std::snprintf(name, sizeof(name), "frame_%04d.jpg", frame_id + 1);
         const std::string camera_name = use_cam0 ? "cam0" : "cam1";
-        cv::Mat left = cv::imread((dataset / "images" / camera_name / name).string());
-        cv::Mat right;
-        if (!single_camera)
-            right = cv::imread((dataset / "images/cam1" / name).string());
-        if (left.empty() || (!single_camera && right.empty())) break;
         const size_t left_index = static_cast<size_t>(views_per_frame * loaded_frames);
         const size_t right_index = left_index + 1;
-        images[left_index].compressCVMat(left);
+        // Keep the original JPEG bytes in memory instead of decoding and
+        // re-encoding every frame at load time. The extractor decodes them
+        // once on demand; decoded RGB pixels are consumed without BGR round trips.
+        const fs::path left_image_path = dataset / "images" / camera_name / name;
+        if (!images[left_index].readJPG(left_image_path.string()))
+        {
+            if (frame_id == 0)
+                std::cerr << "failed to read image: " << left_image_path << "\n";
+            break;
+        }
         if (!single_camera)
-            images[right_index].compressCVMat(right);
+        {
+            const fs::path right_image_path = dataset / "images/cam1" / name;
+            if (!images[right_index].readJPG(right_image_path.string()))
+            {
+                if (frame_id == 0)
+                    std::cerr << "failed to read image: " << right_image_path << "\n";
+                break;
+            }
+        }
         auto left_camera = std::make_shared<COMMON_LYJ::FisheyeCamera>(
-            left.cols, left.rows, use_cam0 ? left_params : right_params);
+            images[left_index].getWidth(), images[left_index].getheight(),
+            use_cam0 ? left_params : right_params);
         std::shared_ptr<COMMON_LYJ::FisheyeCamera> right_camera;
         if (!single_camera)
             right_camera = std::make_shared<COMMON_LYJ::FisheyeCamera>(
-                right.cols, right.rows, right_params);
+                images[right_index].getWidth(), images[right_index].getheight(), right_params);
         MultiFrameDataTex left_frame;
         left_frame.id = static_cast<unsigned int>(left_index);
         left_frame.frameId = static_cast<unsigned int>(loaded_frames);
@@ -1503,6 +1516,7 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
     ReconstructorTex reconstructor;
     reconstructor.setFastMap(config.fastmap);
     reconstructor.setOptimizeRigExtrinsics(config.optimize_rig_extrinsics);
+    reconstructor.setFastLongTrackTriangulation(config.fast_long_track_triangulation);
     reconstructor.setStageCallback([&callbacks](int stage, const std::string& name) {
         if (callbacks.reconstruction_stage)
             callbacks.reconstruction_stage(stage, name);

@@ -27,6 +27,7 @@ int main(int argc, char** argv)
         else if (argument == "--aliked-max-points" && index + 1 < argc)
             options.aliked.max_points = std::stoi(argv[++index]);
         else if (argument == "--prior-only") options.prior_only = true;
+        else if (argument == "--fast-long-track-triangulation") options.fast_long_track_triangulation = true;
         else if (argument == "--optimize-rig-extrinsics") options.optimize_rig_extrinsics = true;
         else if (argument == "--fastmap") options.fastmap = true;
         else if (argument == "--prior-pose-init") options.prior_pose_init = true;
@@ -56,7 +57,8 @@ int main(int argc, char** argv)
         {
             std::cout << "usage: sparse_reconstruction_multi_fish [--dataset DIR] [--output-dir DIR] [--max-frames N] [--sequence-window N]\n"
                          "  [--feature sift|siftgpu|orb|aliked-t16|aliked-n16] [--descriptor auto|sift|orb]\n"
-                         "  [--aliked-max-points N] [--aliked-global] [--camera cam0|cam1|both] [--max-prior-rotation-deg DEG] [--center-match-fraction F] [--prior-epipolar-threshold T] [--colmap-matches DIR] [--lightglue DIR] [--prior-only] [--prior-pose-init | --fastmap] [--undistort-only] [--subimage-match-only] [--pair-test-only --test-frame-a N --test-frame-b N]\n";
+                         "  [--aliked-max-points N] [--aliked-global] [--camera cam0|cam1|both] [--max-prior-rotation-deg DEG] [--center-match-fraction F] [--prior-epipolar-threshold T] [--colmap-matches DIR] [--lightglue DIR] [--prior-only] [--prior-pose-init | --fastmap] [--undistort-only] [--subimage-match-only] [--pair-test-only --test-frame-a N --test-frame-b N]\n"
+                         "  [--fast-long-track-triangulation] approximate candidate pairs for tracks with >32 observations\n";
             return 0;
         }
     }
