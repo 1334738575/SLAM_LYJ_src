@@ -31,6 +31,8 @@ namespace SLAM_LYJ_Tex
 			bool extract_features_only = false;
 			bool extract_point_features = true;
 			bool extract_edge_features = false;
+			// Skip descriptor-match geometric verification / filtering (texture-mesh alignment mode).
+			bool skip_match_verification = false;
 			CannyExtractOptions canny_options;
 			AlikedFeatureMatcher::Options aliked;
 		};
@@ -64,6 +66,7 @@ namespace SLAM_LYJ_Tex
 		const std::vector<FrameDataTex>& getFrameDatas() const { return frameDatas_; }
 		std::vector<FrameDataTex>& getFrameDatas() { return frameDatas_; }
 		const std::vector<MatchDataTex>& getMatchDatas() const { return matchDatas_; }
+		std::vector<MatchDataTex>& getMatchDatas() { return matchDatas_; }
 		void resetPipelineState();
 
 		bool filterFeatureMatchesFromText(

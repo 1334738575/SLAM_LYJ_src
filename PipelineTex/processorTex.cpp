@@ -856,7 +856,8 @@ namespace SLAM_LYJ_Tex
 				}
 
 		// Guided ALIKED retries need geometric verification while the GPU cache is live.
-		if (!matchDescriptorPairs(_frameDatas, matchDatas_, isAliked(options_.feature_type)))
+		const bool verify_matches = !options_.skip_match_verification;
+		if (!matchDescriptorPairs(_frameDatas, matchDatas_, isAliked(options_.feature_type) && verify_matches))
 			return false;
 		if (!isAliked(options_.feature_type))
 			std::cout << "init match cost: " << t.elapsed() << " ms" << std::endl;
@@ -868,7 +869,7 @@ namespace SLAM_LYJ_Tex
 			std::cerr << "[feature-match-text] failed to write raw feature match text files\n";
 		}
 
-		if (!isAliked(options_.feature_type))
+		if (!isAliked(options_.feature_type) && verify_matches)
 			filterMatches(parallel_, _frameDatas, _matchDatas);
 		double tt = t.elapsed();
 		std::cout << "filter match cost: " << tt << " ms" << std::endl;

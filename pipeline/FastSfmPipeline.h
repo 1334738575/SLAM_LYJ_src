@@ -109,6 +109,10 @@ namespace FASTSFM_LYJ
         int sequence_window = 30;
         bool sequence_only = false;
         bool use_mesh = true;
+        // Texture-mesh joint alignment (same flow as texture_mesh_joint.cpp):
+        // requires a mesh and initial poses, skips match verification and the
+        // relative-pose stages and stops after the joint optimisation.
+        bool texture_mesh_align = false;
         // When the dataset provides a multi-camera rig (multi_camera_rig.txt +
         // T_main_sub.txt), keep every sub-camera pose rigidly derived from its
         // main-camera pose after each optimisation stage.

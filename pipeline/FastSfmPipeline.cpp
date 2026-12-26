@@ -39,6 +39,8 @@
 #include "common/Timer.h"
 #include "tex_data_io.h"
 
+#include "pipeline/MeshKeypointDepth.h"
+
 namespace fs = std::filesystem;
 
 namespace FASTSFM_LYJ
@@ -742,6 +744,7 @@ namespace FASTSFM_LYJ
             processor_options.dbow_min_score = options.dbow_min_score;
             processor_options.mesh = mesh_loaded ? &mesh : nullptr;
             processor_options.pre_tcws = prior_tcws;
+            processor_options.skip_match_verification = options.texture_mesh_align;
             processor.setOptions(processor_options);
             processor_configured = true;
         }
@@ -1122,10 +1125,129 @@ namespace FASTSFM_LYJ
         }
 
         // --- stage 4 -----------------------------------------------------
+        // --- stage 4 (texture-mesh alignment mode) --------------------------
+        // Same flow as texture_mesh_joint.cpp: initial poses (priors) + mesh +
+        // raw matches -> OptimizerTex::optimizeTextureMeshJoint, then stop
+        // (no relative pose estimation, triangulation or BA).
+        StageResult stageTextureMeshAlignment()
+        {
+            StageResult result;
+            std::string error;
+            if (!ensureImages(&error))
+            {
+                result.message = error;
+                return result;
+            }
+            if (!mesh_loaded)
+            {
+                result.message = "texture-mesh alignment requires a mesh input (dataset 1.stl / 1.obj)";
+                return result;
+            }
+            if (prior_tcws.empty())
+            {
+                result.message = "texture-mesh alignment requires initial poses (Tcws / rt_*.txt)";
+                return result;
+            }
+            std::vector<SLAM_LYJ_Tex::FrameDataTex> &frames = processor.getFrameDatas();
+            std::vector<SLAM_LYJ_Tex::MatchDataTex> &matches = processor.getMatchDatas();
+            if (frames.empty() || matches.empty())
+            {
+                result.message = "texture-mesh alignment requires feature matches (run feature matching first)";
+                return result;
+            }
+            if (frames.size() != prior_tcws.size())
+            {
+                result.message = "pose / frame count mismatch: frames=" + std::to_string(frames.size()) +
+                                 " poses=" + std::to_string(prior_tcws.size());
+                return result;
+            }
+            for (size_t i = 0; i < frames.size(); ++i)
+            {
+                frames[i].Tcw = prior_tcws[i];
+                frames[i].registered = true;
+            }
+            for (auto &match : matches)
+            {
+                match.orbMatchInliers.assign(match.orbMatches.size(), 1);
+                match.orbMatchInlierCount = static_cast<int>(match.orbMatches.size());
+            }
+            {
+                const MeshKeypointDepth caster(mesh);
+                for (auto &frame : frames)
+                    caster.fill(frame);
+            }
+            std::vector<SLAM_LYJ_Tex::FrameDataTex *> frame_ptrs(frames.size(), nullptr);
+            for (size_t i = 0; i < frames.size(); ++i)
+                frame_ptrs[i] = &frames[i];
+            std::vector<SLAM_LYJ_Tex::MatchDataTex *> match_ptrs(matches.size(), nullptr);
+            for (size_t i = 0; i < matches.size(); ++i)
+                match_ptrs[i] = &matches[i];
+
+            SLAM_LYJ_Tex::OptimizerTex::TextureMeshJointOptions texture_options;
+            texture_options.max_iter = 10;
+            texture_options.reprojection_weight = 1.0;
+            texture_options.plane_weight = 1.0;
+            texture_options.robust_scale = 1.0;
+            texture_options.bidirectional_matches = false;
+            texture_options.update_depth_from_mesh_each_iteration = false;
+            SLAM_LYJ_Tex::OptimizerTex::TextureMeshJointResult texture_result;
+            log("[texture-mesh-align] frames=" + std::to_string(frames.size()) +
+                " matches=" + std::to_string(matches.size()) + " mesh=" + mesh_path);
+            if (!SLAM_LYJ_Tex::OptimizerTex::optimizeTextureMeshJoint(
+                    &mesh, frame_ptrs, match_ptrs, texture_options, &texture_result))
+            {
+                result.message = "texture-mesh joint optimisation failed";
+                return result;
+            }
+            log("[texture-mesh-align] iterations=" + std::to_string(texture_result.iterations) +
+                " observations=" + std::to_string(texture_result.observation_count) +
+                " final_error=" + formatValue(texture_result.final_error, 4));
+
+            std::error_code ec;
+            fs::create_directories(outputDir(), ec);
+            const std::string global_path = artifact("globalPoses_texture_mesh_joint.txt");
+            SLAM_LYJ_Tex::TexDataIo::writeGlobalPoses(global_path, frames, "[texture-mesh-align]");
+            const fs::path rt_dir = fs::path(outputDir()) / "textureMeshJointOptimization_rt";
+            fs::create_directories(rt_dir, ec);
+            for (size_t i = 0; i < frames.size(); ++i)
+            {
+                std::ofstream out(rt_dir / ("rt_" + std::to_string(i) + ".txt"));
+                const COMMON_LYJ::Pose3D &pose = frames[i].Tcw;
+                const Eigen::Matrix3d Rcw = pose.getR();
+                const Eigen::Vector3d tcw = pose.gett();
+                out << std::setprecision(17);
+                out << Rcw(0, 0) << " " << Rcw(0, 1) << " " << Rcw(0, 2) << " " << tcw(0) << "\n";
+                out << Rcw(1, 0) << " " << Rcw(1, 1) << " " << Rcw(1, 2) << " " << tcw(1) << "\n";
+                out << Rcw(2, 0) << " " << Rcw(2, 1) << " " << Rcw(2, 2) << " " << tcw(2) << "\n";
+                out << "0 0 0 1\n";
+            }
+            std::vector<PoseRecord> records(frames.size());
+            for (size_t i = 0; i < frames.size(); ++i)
+            {
+                records[i].id = static_cast<int>(i);
+                records[i].R = frames[i].Tcw.getR();
+                records[i].t = frames[i].Tcw.gett();
+            }
+            writePoseBin(artifact("poses_texture_mesh.bin"), records);
+            pose_frames = frames;
+            result.outputs.push_back(global_path);
+            result.outputs.push_back((rt_dir.string()));
+            result.metrics.add("frames", static_cast<long long>(frames.size()));
+            result.metrics.add("matches", static_cast<long long>(matches.size()));
+            result.metrics.add("iterations", static_cast<long long>(texture_result.iterations));
+            result.metrics.add("observations", static_cast<long long>(texture_result.observation_count));
+            result.metrics.add("final_error", texture_result.final_error);
+            result.ok = true;
+            result.message = "texture-mesh joint optimisation finished";
+            return result;
+        }
+
         StageResult stageGlobalPoseInit()
         {
             StageResult result;
             std::string error;
+            if (options.texture_mesh_align)
+                return stageTextureMeshAlignment();
             if (!ensureRelativePoses(&error))
             {
                 result.message = error;
@@ -1183,6 +1305,12 @@ namespace FASTSFM_LYJ
         {
             StageResult result;
             std::string error;
+            if (options.texture_mesh_align)
+            {
+                result.ok = true;
+                result.message = "skipped: texture-mesh alignment flow";
+                return result;
+            }
             if (!ensureRelativePoses(&error))
             {
                 result.message = error;
@@ -1235,6 +1363,12 @@ namespace FASTSFM_LYJ
         {
             StageResult result;
             std::string error;
+            if (options.texture_mesh_align)
+            {
+                result.ok = true;
+                result.message = "skipped: texture-mesh alignment flow";
+                return result;
+            }
             if (!ensureRelativePoses(&error))
             {
                 result.message = error;
@@ -1609,6 +1743,12 @@ namespace FASTSFM_LYJ
         {
             StageResult result;
             std::string error;
+            if (options.texture_mesh_align)
+            {
+                result.ok = true;
+                result.message = "skipped: texture-mesh alignment flow";
+                return result;
+            }
             clearTriangulationState();
             if (!loadTriangulationFrames(&error))
             {
@@ -1880,6 +2020,12 @@ namespace FASTSFM_LYJ
         {
             StageResult result;
             std::string error;
+            if (options.texture_mesh_align)
+            {
+                result.ok = true;
+                result.message = "skipped: texture-mesh alignment flow";
+                return result;
+            }
             if (!triangulated)
             {
                 clearTriangulationState();
