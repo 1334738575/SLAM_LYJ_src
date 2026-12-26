@@ -1171,11 +1171,7 @@ namespace FASTSFM_LYJ
                 match.orbMatchInliers.assign(match.orbMatches.size(), 1);
                 match.orbMatchInlierCount = static_cast<int>(match.orbMatches.size());
             }
-            {
-                const MeshKeypointDepth caster(mesh);
-                for (auto &frame : frames)
-                    caster.fill(frame);
-            }
+            const MeshKeypointDepth texture_depth_caster(mesh);
             std::vector<SLAM_LYJ_Tex::FrameDataTex *> frame_ptrs(frames.size(), nullptr);
             for (size_t i = 0; i < frames.size(); ++i)
                 frame_ptrs[i] = &frames[i];
@@ -1189,7 +1185,11 @@ namespace FASTSFM_LYJ
             texture_options.plane_weight = 1.0;
             texture_options.robust_scale = 1.0;
             texture_options.bidirectional_matches = false;
-            texture_options.update_depth_from_mesh_each_iteration = false;
+            texture_options.update_depth_from_mesh_each_iteration = true;
+            texture_options.remap_depth_from_mesh = [&texture_depth_caster, &frames]() {
+                for (auto &frame : frames)
+                    texture_depth_caster.fill(frame);
+            };
             SLAM_LYJ_Tex::OptimizerTex::TextureMeshJointResult texture_result;
             log("[texture-mesh-align] frames=" + std::to_string(frames.size()) +
                 " matches=" + std::to_string(matches.size()) + " mesh=" + mesh_path);

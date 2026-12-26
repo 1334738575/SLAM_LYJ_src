@@ -1677,11 +1677,7 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
             match.orbMatchInliers.assign(match.orbMatches.size(), 1);
             match.orbMatchInlierCount = static_cast<int>(match.orbMatches.size());
         }
-        {
-            const FASTSFM_LYJ::MeshKeypointDepth caster(texture_mesh);
-            for (FrameDataTexAbr* frame : frame_ptrs)
-                caster.fill(*static_cast<FrameDataTex*>(frame));
-        }
+        const FASTSFM_LYJ::MeshKeypointDepth texture_depth_caster(texture_mesh);
         std::vector<FrameDataTex*> texture_frames;
         texture_frames.reserve(frame_ptrs.size());
         for (FrameDataTexAbr* frame : frame_ptrs)
@@ -1696,7 +1692,11 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
         texture_options.plane_weight = 1.0;
         texture_options.robust_scale = 1.0;
         texture_options.bidirectional_matches = false;
-        texture_options.update_depth_from_mesh_each_iteration = false;
+        texture_options.update_depth_from_mesh_each_iteration = true;
+        texture_options.remap_depth_from_mesh = [&texture_depth_caster, &texture_frames]() {
+            for (FrameDataTex* frame : texture_frames)
+                texture_depth_caster.fill(*frame);
+        };
         OptimizerTex::TextureMeshJointResult texture_result;
         std::cout << "[texture-mesh-align] frames=" << texture_frames.size()
                   << " matches=" << texture_matches.size() << "\n";
