@@ -24,6 +24,12 @@ namespace FASTSFM_LYJ
         int sequence_window = 30;
         std::string camera = "both"; // cam0, cam1, both
         bool prior_pose_init = false;
+        // Texture-mesh joint alignment: refine the initial (prior) poses on a
+        // mesh instead of verifying matches and running the relative-pose
+        // stages. Requires a mesh and initial poses (Tcws).
+        bool texture_mesh_align = false;
+        // Optional mesh override; otherwise <dataset>/1.stl (or 1.obj) is used.
+        std::string mesh_path;
         bool prior_only = false;
         bool fast_long_track_triangulation = false; // approximate candidate pairs for long tracks
         bool optimize_rig_extrinsics = false;

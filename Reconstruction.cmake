@@ -1,4 +1,4 @@
-slam_shared_library(SLAM_LYJ_src
+﻿slam_shared_library(SLAM_LYJ_src
     PipelineTex/processorTex.cpp
     PipelineTex/reconstructorTex.cpp
     PipelineTex/FastMapTracks.cpp
@@ -11,6 +11,7 @@ slam_shared_library(SLAM_LYJ_src
     pipeline/triangle_validation_key_drive.cpp
     pipeline/point_validation.cpp
     pipeline/canny_line_optimization.cpp
-    pipeline/texture_mesh_joint.cpp)
+    pipeline/texture_mesh_joint.cpp
+    pipeline/MeshKeypointDepth.cpp)
 slam_headers(SLAM_LYJ_src Abstract AbstractTex AbstractTexSimple PipelineTex pipeline)
 target_link_libraries(SLAM_LYJ_src PUBLIC ImageProcess_LYJ PRIVATE OPTIMIZE_LYJ)

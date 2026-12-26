@@ -10,6 +10,8 @@
 #include "IO/MeshIO.h"
 #include "ImageCommon/FisheyeViews.h"
 #include "IO/SimpleIO.h"
+#include "optimizerImp/optimizerTex.h"
+#include "pipeline/MeshKeypointDepth.h"
 #include "base/Triangler.h"
 
 #include <algorithm>
@@ -1222,6 +1224,32 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
     const bool single_camera = camera_selection != "both";
     const bool use_cam0 = camera_selection != "cam1";
 
+    COMMON_LYJ::BaseTriMesh texture_mesh;
+    if (config.texture_mesh_align)
+    {
+        fs::path mesh_path = config.mesh_path.empty()
+            ? (dataset / "1.stl")
+            : fs::path(config.mesh_path);
+        if (config.mesh_path.empty() && !fs::exists(mesh_path) && fs::exists(dataset / "1.obj"))
+            mesh_path = dataset / "1.obj";
+        if (!fs::exists(mesh_path) ||
+            !COMMON_LYJ::readMeshAuto(mesh_path.string(), texture_mesh) ||
+            texture_mesh.getFn() <= 0)
+        {
+            std::cerr << "[texture-mesh-align] requires a mesh input: "
+                      << mesh_path.string() << " (1.stl / 1.obj in the dataset)\n";
+            return 1;
+        }
+        if (!fs::exists(dataset / "Tcws" / "tcw_0.txt"))
+        {
+            std::cerr << "[texture-mesh-align] requires initial poses: " << (dataset / "Tcws").string() << "\n";
+            return 1;
+        }
+        std::cout << "[texture-mesh-align] mesh=" << mesh_path.string()
+                  << " faces=" << texture_mesh.getFn()
+                  << " (match filtering / relative pose stages are skipped)\n";
+    }
+
     std::error_code error;
     fs::create_directories(output, error);
     if (error) { std::cerr << "failed to create output: " << error.message() << "\n"; return 1; }
@@ -1544,7 +1572,7 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
                     static_cast<uint32_t>(second), matches.back().id);
             }
 
-    if (!processor.matchDescriptorPairs(frame_ptrs, matches, true,
+    if (!processor.matchDescriptorPairs(frame_ptrs, matches, !config.texture_mesh_align,
                                         config.center_match_fraction, callbacks.should_stop))
     {
         const bool stopped = callbacks.should_stop && callbacks.should_stop();
@@ -1558,10 +1586,13 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
         match_ptrs.push_back(&match);
         uint32_t first, second;
         MatchDataAbr::uint64toTwoUint32(match.id, first, second);
-        if (config.prior_epipolar_threshold > 0.0)
-            filterMatchesByPriorEpipolar(match, frames[first], frames[second], config.prior_epipolar_threshold);
-        if (rejectByPriorRotation(match, frames[first], frames[second], config.max_prior_rotation_angle_deg))
-            ++prior_rotation_rejected;
+        if (!config.texture_mesh_align)
+        {
+            if (config.prior_epipolar_threshold > 0.0)
+                filterMatchesByPriorEpipolar(match, frames[first], frames[second], config.prior_epipolar_threshold);
+            if (rejectByPriorRotation(match, frames[first], frames[second], config.max_prior_rotation_angle_deg))
+                ++prior_rotation_rejected;
+        }
     }
     }
     std::cout << "prior-rotation check: rejected pairs=" << prior_rotation_rejected
@@ -1627,6 +1658,88 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
         // Keep the pre-BA poses for the viewer's "initialisation" layer.
         if (!FASTSFM_LYJ::writePoseBin((output / "poses_init.bin").string(), makePoseRecords(frames)))
             std::cerr << "[multi-fish] failed to write poses_init.bin\n";
+    }
+    if (config.texture_mesh_align)
+    {
+        // Joint texture-mesh pose optimisation: use the loaded Tcws as the
+        // initial poses and refine them on the mesh with the raw matches.
+        // Every view is treated as an independent camera pose in this mode.
+        for (MultiFrameDataTex& frame : frames)
+        {
+            if (frame.cameraRig != nullptr && frame.fixedRig)
+            {
+                frame.Tcw = frame.getTcw();
+                frame.fixedRig = false;
+            }
+        }
+        for (MatchDataTex& match : matches)
+        {
+            match.orbMatchInliers.assign(match.orbMatches.size(), 1);
+            match.orbMatchInlierCount = static_cast<int>(match.orbMatches.size());
+        }
+        {
+            const FASTSFM_LYJ::MeshKeypointDepth caster(texture_mesh);
+            for (FrameDataTexAbr* frame : frame_ptrs)
+                caster.fill(*static_cast<FrameDataTex*>(frame));
+        }
+        std::vector<FrameDataTex*> texture_frames;
+        texture_frames.reserve(frame_ptrs.size());
+        for (FrameDataTexAbr* frame : frame_ptrs)
+            texture_frames.push_back(static_cast<FrameDataTex*>(frame));
+        std::vector<MatchDataTex*> texture_matches;
+        texture_matches.reserve(matches.size());
+        for (MatchDataTex& match : matches)
+            texture_matches.push_back(&match);
+        OptimizerTex::TextureMeshJointOptions texture_options;
+        texture_options.max_iter = 10;
+        texture_options.reprojection_weight = 1.0;
+        texture_options.plane_weight = 1.0;
+        texture_options.robust_scale = 1.0;
+        texture_options.bidirectional_matches = false;
+        texture_options.update_depth_from_mesh_each_iteration = false;
+        OptimizerTex::TextureMeshJointResult texture_result;
+        std::cout << "[texture-mesh-align] frames=" << texture_frames.size()
+                  << " matches=" << texture_matches.size() << "\n";
+        if (!OptimizerTex::optimizeTextureMeshJoint(&texture_mesh, texture_frames, texture_matches,
+                                                    texture_options, &texture_result))
+        {
+            std::cerr << "[texture-mesh-align] optimisation failed\n";
+            multiFishStageFinished(FASTSFM_LYJ::MultiFishStage::Reconstruction, false,
+                                   "texture mesh alignment failed");
+            return 1;
+        }
+        std::cout << "[texture-mesh-align] iterations=" << texture_result.iterations
+                  << " observations=" << texture_result.observation_count
+                  << " final_error=" << texture_result.final_error << "\n";
+        if (!FASTSFM_LYJ::writePoseBin((output / "poses_texture_mesh.bin").string(),
+                                       makePoseRecords(frames)))
+            std::cerr << "[texture-mesh-align] failed to write poses_texture_mesh.bin\n";
+        // Same outputs as texture_mesh_joint.cpp and, like that flow, stop
+        // after the joint optimisation: no triangulation or BA afterwards.
+        std::vector<FrameDataTex> texture_pose_frames;
+        texture_pose_frames.reserve(frames.size());
+        for (const MultiFrameDataTex& frame : frames)
+            texture_pose_frames.push_back(static_cast<const FrameDataTex&>(frame));
+        TexDataIo::writeGlobalPoses(
+            (output / "globalPoses_texture_mesh_joint.txt").string(),
+            texture_pose_frames, "[texture-mesh-align]");
+        const fs::path rt_output = output / "textureMeshJointOptimization_rt";
+        fs::create_directories(rt_output, error);
+        for (size_t i = 0; i < texture_pose_frames.size(); ++i)
+        {
+            std::ofstream out(rt_output / ("rt_" + std::to_string(i) + ".txt"));
+            const COMMON_LYJ::Pose3D& pose = texture_pose_frames[i].getTcw();
+            const Eigen::Matrix3d Rcw = pose.getR();
+            const Eigen::Vector3d tcw = pose.gett();
+            out << std::setprecision(17);
+            out << Rcw(0, 0) << " " << Rcw(0, 1) << " " << Rcw(0, 2) << " " << tcw(0) << "\n";
+            out << Rcw(1, 0) << " " << Rcw(1, 1) << " " << Rcw(1, 2) << " " << tcw(1) << "\n";
+            out << Rcw(2, 0) << " " << Rcw(2, 1) << " " << Rcw(2, 2) << " " << tcw(2) << "\n";
+            out << "0 0 0 1\n";
+        }
+        std::cout << "[texture-mesh-align] finished; poses written to "
+                     "globalPoses_texture_mesh_joint.txt / textureMeshJointOptimization_rt\n";
+        return 0;
     }
     multiFishStageStarted(FASTSFM_LYJ::MultiFishStage::Reconstruction, "reconstruction");
     const bool reconstruct_ok = config.prior_pose_init
