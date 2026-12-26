@@ -191,7 +191,7 @@ namespace
                 ? static_cast<size_t>(frame_id)
                 : static_cast<size_t>(2 * frame_id);
             if (view_id >= frames.size() ||
-                !writePose(output / "Tcws" / ("tcw_" + std::to_string(frame_id) + ".txt"),
+                !writePose(output / "Tcws" / ("rt_" + std::to_string(frame_id) + ".txt"),
                            frames[view_id].getTcw()))
                 return false;
         }
