@@ -972,6 +972,56 @@ namespace FASTSFM_LYJ
             return writeBracketPoseFile(path, poses);
         }
 
+        bool reuseStageCacheEnabled() const
+        {
+            return options.reuse_stage_cache && options.texture_mesh_align;
+        }
+
+        bool loadCachedFeatures()
+        {
+            const std::string cache_path = artifact("features.bin");
+            if (!fs::exists(cache_path))
+                return false;
+            std::string cache_error;
+            if (!processor.loadFeaturesFromBin(cache_path, &cache_error))
+            {
+                log("[cache] failed to load " + cache_path + ": " + cache_error);
+                return false;
+            }
+            log("[cache] loaded features from " + cache_path);
+            return true;
+        }
+
+        bool loadCachedPairs()
+        {
+            const std::string cache_path = artifact("pairs.bin");
+            if (!fs::exists(cache_path))
+                return false;
+            std::string cache_error;
+            if (!processor.loadPairsFromBin(cache_path, &cache_error))
+            {
+                log("[cache] failed to load " + cache_path + ": " + cache_error);
+                return false;
+            }
+            log("[cache] loaded pairs from " + cache_path);
+            return true;
+        }
+
+        bool loadCachedMatches()
+        {
+            const std::string cache_path = artifact("matches.bin");
+            if (!fs::exists(cache_path))
+                return false;
+            std::string cache_error;
+            if (!processor.loadMatchesFromBin(cache_path, &cache_error))
+            {
+                log("[cache] failed to load " + cache_path + ": " + cache_error);
+                return false;
+            }
+            log("[cache] loaded matches from " + cache_path);
+            return true;
+        }
+
         // --- stage 1 -----------------------------------------------------
         StageResult stageFeatureExtraction()
         {
@@ -982,7 +1032,8 @@ namespace FASTSFM_LYJ
                 result.message = error;
                 return result;
             }
-            if (!processor.runFeatureExtraction())
+            const bool loaded_from_cache = reuseStageCacheEnabled() && loadCachedFeatures();
+            if (!loaded_from_cache && !processor.runFeatureExtraction())
             {
                 result.message = "feature extraction failed";
                 return result;
@@ -1027,12 +1078,17 @@ namespace FASTSFM_LYJ
                 result.message = error;
                 return result;
             }
-            if (!processor.hasFeatures() && !processor.runFeatureExtraction())
+            if (!processor.hasFeatures())
             {
-                result.message = "feature extraction failed before pair generation";
-                return result;
+                const bool loaded_features = reuseStageCacheEnabled() && loadCachedFeatures();
+                if (!loaded_features && !processor.runFeatureExtraction())
+                {
+                    result.message = "feature extraction failed before pair generation";
+                    return result;
+                }
             }
-            if (!processor.runPairGeneration())
+            const bool loaded_pairs = reuseStageCacheEnabled() && loadCachedPairs();
+            if (!loaded_pairs && !processor.runPairGeneration())
             {
                 result.message = "match-pair generation failed";
                 return result;
@@ -1069,11 +1125,17 @@ namespace FASTSFM_LYJ
                 result.message = error;
                 return result;
             }
-            if (!processor.hasFeatures() && !processor.runFeatureExtraction())
+            if (!processor.hasFeatures())
             {
-                result.message = "feature extraction failed before matching";
-                return result;
+                const bool loaded_features = reuseStageCacheEnabled() && loadCachedFeatures();
+                if (!loaded_features && !processor.runFeatureExtraction())
+                {
+                    result.message = "feature extraction failed before matching";
+                    return result;
+                }
             }
+            if (!processor.hasPairs() && reuseStageCacheEnabled())
+                loadCachedPairs();
             if (!processor.hasPairs())
             {
                 std::vector<std::vector<bool>> matrix;
@@ -1090,7 +1152,8 @@ namespace FASTSFM_LYJ
                     return result;
                 }
             }
-            if (!processor.runMatchingAndDump())
+            const bool loaded_matches = reuseStageCacheEnabled() && loadCachedMatches();
+            if (!loaded_matches && !processor.runMatchingAndDump())
             {
                 result.message = "feature matching failed";
                 return result;

@@ -925,6 +925,114 @@ namespace SLAM_LYJ_Tex
 		return false;
 	}
 
+	bool ProcessorTex::loadFeaturesFromBin(const std::string &path, std::string *error)
+	{
+		if (frameDatas_.empty())
+		{
+			if (error) *error = "no frames prepared";
+			return false;
+		}
+		std::vector<FASTSFM_LYJ::FeatureFrameRecord> records;
+		if (!FASTSFM_LYJ::readFeatureBin(path, records, error))
+			return false;
+		if (records.size() != frameDatas_.size())
+		{
+			if (error) *error = "feature bin frame count mismatch: bin=" + std::to_string(records.size()) +
+				" frames=" + std::to_string(frameDatas_.size());
+			return false;
+		}
+		for (size_t i = 0; i < frameDatas_.size(); ++i)
+		{
+			FrameDataTex &frame = frameDatas_[i];
+			const auto &record = records[i];
+			frame.orbKeypoints.clear();
+			frame.orbKeypoints.reserve(record.keypoints.size());
+			for (const cv::Point2f &pt : record.keypoints)
+				frame.orbKeypoints.emplace_back(pt, 1.0f);
+			// The bin only stores keypoint positions (no descriptors): this
+			// path is meant to be followed by loadMatchesFromBin / downstream
+			// geometry, not by descriptor matching.
+			frame.orbDescriptors.release();
+			frame.keypointDepths.assign(frame.orbKeypoints.size(), 0.0f);
+			frame.fIds.assign(frame.orbKeypoints.size(), -1);
+			frame.keypoint_to_landmark.assign(frame.orbKeypoints.size(), -1);
+			frame.visibleFaceIds.clear();
+		}
+		pairDatas_.clear();
+		matchDatas_.clear();
+		correspondGraph_.clear();
+		return true;
+	}
+
+	bool ProcessorTex::loadPairsFromBin(const std::string &path, std::string *error)
+	{
+		FASTSFM_LYJ::PairFileRecord record;
+		if (!FASTSFM_LYJ::readPairBin(path, record, error))
+			return false;
+		if (record.frame_count != static_cast<int>(frameDatas_.size()))
+		{
+			if (error) *error = "pair bin frame count mismatch: bin=" + std::to_string(record.frame_count) +
+				" frames=" + std::to_string(frameDatas_.size());
+			return false;
+		}
+		const size_t n = frameDatas_.size();
+		std::vector<std::vector<bool>> matrix(n, std::vector<bool>(n, false));
+		for (const auto &pair : record.pairs)
+		{
+			if (pair.id1 < 0 || pair.id2 < 0 || pair.id1 >= static_cast<int>(n) ||
+				pair.id2 >= static_cast<int>(n) || pair.id1 == pair.id2)
+				continue;
+			matrix[static_cast<size_t>(pair.id1)][static_cast<size_t>(pair.id2)] = true;
+			matrix[static_cast<size_t>(pair.id2)][static_cast<size_t>(pair.id1)] = true;
+		}
+		pairDatas_ = std::move(matrix);
+		matchDatas_.clear();
+		correspondGraph_.clear();
+		return true;
+	}
+
+	bool ProcessorTex::loadMatchesFromBin(const std::string &path, std::string *error)
+	{
+		FASTSFM_LYJ::MatchFileRecord record;
+		if (!FASTSFM_LYJ::readMatchBin(path, record, error))
+			return false;
+		if (record.frame_count != static_cast<int>(frameDatas_.size()))
+		{
+			if (error) *error = "match bin frame count mismatch: bin=" + std::to_string(record.frame_count) +
+				" frames=" + std::to_string(frameDatas_.size());
+			return false;
+		}
+		const int n = static_cast<int>(frameDatas_.size());
+		std::vector<MatchDataTex> matches;
+		matches.reserve(record.pairs.size());
+		for (const auto &pair : record.pairs)
+		{
+			if (pair.id1 < 0 || pair.id2 < 0 || pair.id1 >= n || pair.id2 >= n)
+				continue;
+			MatchDataTex match;
+			MatchDataAbr::twoUint32toUint64(static_cast<unsigned int>(pair.id1),
+				static_cast<unsigned int>(pair.id2), match.id);
+			match.orbMatches.reserve(pair.matches.size());
+			for (const auto &m : pair.matches)
+				match.orbMatches.emplace_back(m.first, m.second, 0.0f);
+			// matches.bin stores the verified inliers only: mark them all as inliers.
+			match.orbMatchInliers.assign(pair.matches.size(), 1);
+			match.orbMatchInlierCount = static_cast<int>(pair.matches.size());
+			if (pair.matches.size() >= 80)
+			{
+				match.orbInitialCandidate.valid = true;
+				match.orbInitialCandidate.view_a = pair.id1;
+				match.orbInitialCandidate.view_b = pair.id2;
+				match.orbInitialCandidate.inliers = static_cast<int>(pair.matches.size());
+				match.orbInitialCandidate.model_type = pair.model == "homography" ? 2 : 1;
+			}
+			matches.push_back(std::move(match));
+		}
+		matchDatas_ = std::move(matches);
+		correspondGraph_.generate(frameDatas_, matchDatas_);
+		return true;
+	}
+
 	void ProcessorTex::resetPipelineState()
 	{
 		frameDatas_.clear();

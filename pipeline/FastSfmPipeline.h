@@ -113,6 +113,11 @@ namespace FASTSFM_LYJ
         // requires a mesh and initial poses, skips match verification and the
         // relative-pose stages and stops after the joint optimisation.
         bool texture_mesh_align = false;
+        // Reuse the stage bins already present in output_dir (features.bin /
+        // pairs.bin / matches.bin) instead of re-running feature extraction,
+        // pair generation and matching.  Honoured in texture-mesh alignment
+        // mode (the mode that loads these bins without needing descriptors).
+        bool reuse_stage_cache = false;
         // When the dataset provides a multi-camera rig (multi_camera_rig.txt +
         // T_main_sub.txt), keep every sub-camera pose rigidly derived from its
         // main-camera pose after each optimisation stage.

@@ -61,6 +61,11 @@ namespace SLAM_LYJ_Tex
 
 		bool hasFrames() const { return !frameDatas_.empty(); }
 		bool hasFeatures() const;
+		// Load stage outputs saved by dumpTexToDirectory (features.bin /
+		// pairs.bin / matches.bin) instead of re-running extraction/matching.
+		bool loadFeaturesFromBin(const std::string &path, std::string *error = nullptr);
+		bool loadPairsFromBin(const std::string &path, std::string *error = nullptr);
+		bool loadMatchesFromBin(const std::string &path, std::string *error = nullptr);
 		bool hasPairs() const { return !pairDatas_.empty(); }
 		void setPairs(const std::vector<std::vector<bool>>& _pairs) { pairDatas_ = _pairs; }
 		const std::vector<std::vector<bool>>& getPairs() const { return pairDatas_; }
