@@ -1728,7 +1728,15 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
         std::vector<FrameDataTex> texture_pose_frames;
         texture_pose_frames.reserve(frames.size());
         for (const MultiFrameDataTex& frame : frames)
-            texture_pose_frames.push_back(static_cast<const FrameDataTex&>(frame));
+        {
+            // Slicing to FrameDataTex drops MultiFrameDataTex::getTcw(), so the
+            // stored Tcw field (the shared main-camera pose when fixedRig is
+            // true) would be written for the sub-camera views as well.  Copy the
+            // effective per-view pose instead.
+            FrameDataTex pose_frame = static_cast<const FrameDataTex&>(frame);
+            pose_frame.Tcw = frame.getTcw();
+            texture_pose_frames.push_back(std::move(pose_frame));
+        }
         TexDataIo::writeGlobalPoses(
             (output / "globalPoses_texture_mesh_joint.txt").string(),
             texture_pose_frames, "[texture-mesh-align]");
