@@ -720,6 +720,10 @@ namespace SLAM_LYJ_Tex
 		// Use the Option default (0.5) unless the caller asked for more.
 		if (opt.useVisibleFacePairing && opt.pairOverlapRatio < 0.5f)
 			opt.pairOverlapRatio = 0.5f;
+		// Cap the number of match pairs each image can have (otherwise the
+		// visible-face pairing yields ~150 pairs/frame -> hours of matching).
+		if (opt.useVisibleFacePairing)
+			opt.maxPairsPerFrame = 60;
 		if (options_.sequence_only)
 		{
 			opt.nnOL = 0;
