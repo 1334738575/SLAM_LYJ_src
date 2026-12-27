@@ -464,7 +464,8 @@ namespace SLAM_LYJ_Tex
 			COMMON_LYJ::ThreadPool *parallel,
 			const std::vector<FrameDataTexAbr *> &frame_data_abrs,
 			const std::vector<MatchDataTexAbr *> &match_data_abrs,
-			double center_fraction = 0.0, const std::function<bool()> &should_stop = {})
+			double center_fraction = 0.0, const std::function<bool()> &should_stop = {},
+			const MatchFilterThresholds &thresholds = MatchFilterThresholds{})
 		{
 			auto func_filter = [&](uint64_t start, uint64_t end)
 			{
@@ -481,7 +482,7 @@ namespace SLAM_LYJ_Tex
 					MatcherTex::filerMatches(
 						frame_data_abrs[static_cast<size_t>(local_id1)],
 						frame_data_abrs[static_cast<size_t>(local_id2)],
-						match_data_abrs[static_cast<size_t>(i)], center_fraction);
+						match_data_abrs[static_cast<size_t>(i)], center_fraction, thresholds);
 				}
 			};
 			if (parallel)
@@ -787,12 +788,14 @@ namespace SLAM_LYJ_Tex
 	}
 	bool ProcessorTex::matchDescriptorPairs(const std::vector<FrameDataTexAbr *> &frames,
 		std::vector<MatchDataTex> &pairs, bool verify, double center_fraction,
-		const std::function<bool()> &should_stop)
+		const std::function<bool()> &should_stop, bool relaxed_filter)
 	{
 		AlikedFeatureMatcher::Verify check;
 		if (verify)
 			check = [&](std::vector<MatchDataTexAbr *> &pending) {
-				filterMatches(parallel_, frames, pending, center_fraction, should_stop);
+				filterMatches(parallel_, frames, pending, center_fraction, should_stop,
+					relaxed_filter ? MatchFilterThresholds::relaxed()
+								   : MatchFilterThresholds{});
 			};
 
 		if (isAliked(options_.feature_type))
@@ -856,8 +859,8 @@ namespace SLAM_LYJ_Tex
 				}
 
 		// Guided ALIKED retries need geometric verification while the GPU cache is live.
-		const bool verify_matches = !options_.skip_match_verification;
-		if (!matchDescriptorPairs(_frameDatas, matchDatas_, isAliked(options_.feature_type) && verify_matches))
+		if (!matchDescriptorPairs(_frameDatas, matchDatas_, isAliked(options_.feature_type),
+		                          0.0, {}, options_.relaxed_match_filter))
 			return false;
 		if (!isAliked(options_.feature_type))
 			std::cout << "init match cost: " << t.elapsed() << " ms" << std::endl;
@@ -869,8 +872,10 @@ namespace SLAM_LYJ_Tex
 			std::cerr << "[feature-match-text] failed to write raw feature match text files\n";
 		}
 
-		if (!isAliked(options_.feature_type) && verify_matches)
-			filterMatches(parallel_, _frameDatas, _matchDatas);
+		if (!isAliked(options_.feature_type))
+			filterMatches(parallel_, _frameDatas, _matchDatas, 0.0, {},
+				options_.relaxed_match_filter ? MatchFilterThresholds::relaxed()
+											  : MatchFilterThresholds{});
 		double tt = t.elapsed();
 		std::cout << "filter match cost: " << tt << " ms" << std::endl;
 		correspondGraph_.generate(frameDatas_, matchDatas_);

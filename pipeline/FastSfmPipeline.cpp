@@ -744,7 +744,7 @@ namespace FASTSFM_LYJ
             processor_options.dbow_min_score = options.dbow_min_score;
             processor_options.mesh = mesh_loaded ? &mesh : nullptr;
             processor_options.pre_tcws = prior_tcws;
-            processor_options.skip_match_verification = options.texture_mesh_align;
+            processor_options.relaxed_match_filter = options.texture_mesh_align;
             processor.setOptions(processor_options);
             processor_configured = true;
         }
@@ -1166,11 +1166,8 @@ namespace FASTSFM_LYJ
                 frames[i].Tcw = prior_tcws[i];
                 frames[i].registered = true;
             }
-            for (auto &match : matches)
-            {
-                match.orbMatchInliers.assign(match.orbMatches.size(), 1);
-                match.orbMatchInlierCount = static_cast<int>(match.orbMatches.size());
-            }
+            // Keep the inlier masks produced by the (relaxed) geometric match
+            // verification: only those matches go to the joint optimisation.
             const MeshKeypointDepth texture_depth_caster(mesh);
             std::vector<SLAM_LYJ_Tex::FrameDataTex *> frame_ptrs(frames.size(), nullptr);
             for (size_t i = 0; i < frames.size(); ++i)

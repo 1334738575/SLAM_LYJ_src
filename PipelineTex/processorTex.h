@@ -31,8 +31,9 @@ namespace SLAM_LYJ_Tex
 			bool extract_features_only = false;
 			bool extract_point_features = true;
 			bool extract_edge_features = false;
-			// Skip descriptor-match geometric verification / filtering (texture-mesh alignment mode).
-			bool skip_match_verification = false;
+			// Looser geometric match-filter thresholds (texture-mesh alignment mode):
+			// still filters obviously wrong matches, accepts noisier inliers.
+			bool relaxed_match_filter = false;
 			CannyExtractOptions canny_options;
 			AlikedFeatureMatcher::Options aliked;
 		};
@@ -82,7 +83,7 @@ namespace SLAM_LYJ_Tex
 		// Match preselected view IDs, keeping the caller's rig frames and pair storage.
 		bool matchDescriptorPairs(const std::vector<FrameDataTexAbr *> &frames,
 			std::vector<MatchDataTex> &pairs, bool verify, double center_fraction = 0.0,
-			const std::function<bool()> &should_stop = {});
+			const std::function<bool()> &should_stop = {}, bool relaxed_filter = false);
 
 		bool matchFeaturesTex(const std::vector<FrameDataTexAbr *> &_frameDatas, const std::vector<std::vector<bool>> &_pairDatas, std::vector<MatchDataTexAbr *> &_matchDatas) override;
 

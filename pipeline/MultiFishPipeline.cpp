@@ -1572,8 +1572,11 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
                     static_cast<uint32_t>(second), matches.back().id);
             }
 
-    if (!processor.matchDescriptorPairs(frame_ptrs, matches, !config.texture_mesh_align,
-                                        config.center_match_fraction, callbacks.should_stop))
+    // Texture-mesh alignment mode keeps the geometric match verification but
+    // with relaxed thresholds (initial poses are only approximate).
+    if (!processor.matchDescriptorPairs(frame_ptrs, matches, true,
+                                        config.center_match_fraction, callbacks.should_stop,
+                                        config.texture_mesh_align))
     {
         const bool stopped = callbacks.should_stop && callbacks.should_stop();
         multiFishStageFinished(FASTSFM_LYJ::MultiFishStage::Matching, false,
@@ -1586,13 +1589,15 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
         match_ptrs.push_back(&match);
         uint32_t first, second;
         MatchDataAbr::uint64toTwoUint32(match.id, first, second);
-        if (!config.texture_mesh_align)
-        {
-            if (config.prior_epipolar_threshold > 0.0)
-                filterMatchesByPriorEpipolar(match, frames[first], frames[second], config.prior_epipolar_threshold);
-            if (rejectByPriorRotation(match, frames[first], frames[second], config.max_prior_rotation_angle_deg))
-                ++prior_rotation_rejected;
-        }
+        // In texture-mesh alignment mode the prior-based checks use relaxed
+        // thresholds (the poses will be refined by the joint optimisation).
+        const double epipolar_threshold = config.prior_epipolar_threshold > 0.0
+            ? config.prior_epipolar_threshold * (config.texture_mesh_align ? 2.0 : 1.0) : 0.0;
+        const double rotation_angle_deg = config.max_prior_rotation_angle_deg * (config.texture_mesh_align ? 2.0 : 1.0);
+        if (epipolar_threshold > 0.0)
+            filterMatchesByPriorEpipolar(match, frames[first], frames[second], epipolar_threshold);
+        if (rejectByPriorRotation(match, frames[first], frames[second], rotation_angle_deg))
+            ++prior_rotation_rejected;
     }
     }
     std::cout << "prior-rotation check: rejected pairs=" << prior_rotation_rejected
@@ -1672,11 +1677,8 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
                 frame.fixedRig = false;
             }
         }
-        for (MatchDataTex& match : matches)
-        {
-            match.orbMatchInliers.assign(match.orbMatches.size(), 1);
-            match.orbMatchInlierCount = static_cast<int>(match.orbMatches.size());
-        }
+        // Keep the inlier masks produced by the (relaxed) geometric match
+        // verification: only those matches go to the joint optimisation.
         const FASTSFM_LYJ::MeshKeypointDepth texture_depth_caster(texture_mesh);
         std::vector<FrameDataTex*> texture_frames;
         texture_frames.reserve(frame_ptrs.size());
