@@ -734,13 +734,16 @@ namespace SLAM_LYJ_Tex
 		if (!options_.sequence_only && options_.mesh != nullptr && options_.mesh->getFn() > 0 &&
 			options_.pre_tcws.size() == frameDatas_.size() && !_frameDatas.empty())
 		{
-			COMMON_LYJ::PinholeCamera *camera = nullptr;
+			// Use the camera-module projector so fisheye datasets get visible-face
+			// data as well. (dynamic_cast<PinholeCamera*> used to return null for a
+			// FisheyeCamera and silently left all visibleFaceIds empty, which made
+			// visible-face pairing fall back to nearly all-pairs.)
+			COMMON_LYJ::CameraModule *camera = nullptr;
 			for (FrameDataTexAbr *frame_abr : _frameDatas)
 			{
 				if (frame_abr != nullptr)
 				{
-					camera = dynamic_cast<COMMON_LYJ::PinholeCamera *>(
-						static_cast<FrameDataTex *>(frame_abr)->cam.get());
+					camera = static_cast<FrameDataTex *>(frame_abr)->cam.get();
 					break;
 				}
 			}
