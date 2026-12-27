@@ -801,8 +801,12 @@ namespace FASTSFM_LYJ
             const bool full_size = SLAM_LYJ_Tex::isAliked(toTexFeature(options.feature_type));
             for (int i = 0; i < frame_count; ++i)
             {
+                // Full-size (ALIKED) frames are decoded on demand inside the
+                // extractor from compressed_images. Keeping a decoded cv::Mat
+                // per frame here costs 4096*3072*3 = 37.7 MB x 1000 = ~38 GB.
+                cv::Mat *preview = full_size ? nullptr : &images[i];
                 if (!SLAM_LYJ_Tex::readFrame(dir, i, full_size, options.camera_type,
-                                             compressed_images[i], cameras[i], &images[i], error))
+                                             compressed_images[i], cameras[i], preview, error))
                     return false;
             }
 
