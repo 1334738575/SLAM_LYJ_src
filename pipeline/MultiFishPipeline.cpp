@@ -1668,13 +1668,20 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
     {
         // Joint texture-mesh pose optimisation: use the loaded Tcws as the
         // initial poses and refine them on the mesh with the raw matches.
-        // Every view is treated as an independent camera pose in this mode.
-        for (MultiFrameDataTex& frame : frames)
+        // By default keep the rig: sub-cameras stay rigidly attached to their
+        // main camera (one shared main-camera pose variable + calibrated
+        // T_main_sub in the texture-mesh depth factor).  Only when the caller
+        // asks to optimise the rig extrinsics do we drop that link and treat
+        // every view as an independent camera.
+        if (config.optimize_rig_extrinsics)
         {
-            if (frame.cameraRig != nullptr && frame.fixedRig)
+            for (MultiFrameDataTex& frame : frames)
             {
-                frame.Tcw = frame.getTcw();
-                frame.fixedRig = false;
+                if (frame.cameraRig != nullptr && frame.fixedRig)
+                {
+                    frame.Tcw = frame.getTcw();
+                    frame.fixedRig = false;
+                }
             }
         }
         // Keep the inlier masks produced by the (relaxed) geometric match
