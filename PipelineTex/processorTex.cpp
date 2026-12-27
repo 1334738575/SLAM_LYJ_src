@@ -715,12 +715,11 @@ namespace SLAM_LYJ_Tex
 		// observe the same mesh region; keep it enabled whenever a mesh exists.
 		opt.useVisibleFacePairing = !options_.sequence_only &&
 			options_.mesh != nullptr && options_.mesh->getFn() > 0;
-		// A face-level overlap of half the smaller view is too strict for a
-		// room-scale mesh: distant views of the same wall share far fewer
-		// individual triangles. Keep a meaningful overlap, but do not let the
-		// threshold silently suppress all long-baseline pairs.
-		if (opt.useVisibleFacePairing && opt.pairOverlapRatio > 0.2f)
-			opt.pairOverlapRatio = 0.2f;
+		// Raise the visible-face overlap threshold above the old forced 0.2:
+		// at 0.2 a 1000-frame room scan still produced ~3.4e5 of 5e5 pairs.
+		// Use the Option default (0.5) unless the caller asked for more.
+		if (opt.useVisibleFacePairing && opt.pairOverlapRatio < 0.5f)
+			opt.pairOverlapRatio = 0.5f;
 		if (options_.sequence_only)
 		{
 			opt.nnOL = 0;
