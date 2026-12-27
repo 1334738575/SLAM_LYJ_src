@@ -776,7 +776,9 @@ namespace FASTSFM_LYJ
                 return false;
 
             const std::string dir = normalizeDir(options.dataset_dir);
-            if (options.use_mesh)
+            // Texture-mesh alignment always needs the mesh: require it even when
+            // the separate "mesh projection / visible-face pairing" option is off.
+            if (options.use_mesh || options.texture_mesh_align)
             {
                 std::string candidate = dir + "1.stl";
                 if (!fs::exists(candidate) && fs::exists(dir + "1.obj"))
