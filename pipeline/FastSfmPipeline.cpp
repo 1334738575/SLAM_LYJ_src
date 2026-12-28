@@ -40,6 +40,8 @@
 #include "tex_data_io.h"
 
 #include "pipeline/MeshKeypointDepth.h"
+#include "pipeline/TextureMeshKeyframes.h"
+#include "common/projector.h"
 
 namespace fs = std::filesystem;
 
@@ -1093,6 +1095,31 @@ namespace FASTSFM_LYJ
                 result.message = "match-pair generation failed";
                 return result;
             }
+            if (options.texture_mesh_align)
+            {
+                // Keyframe selection by visible-face projection overlap happens
+                // BEFORE pair generation is consumed: pairs are filtered down to
+                // keyframe-keyframe and non-keyframe -> reference-group pairs.
+                auto& sf_frames = processor.getFrameDatas();
+                std::vector<SLAM_LYJ_Tex::FrameDataTex*> sf_frame_ptrs;
+                sf_frame_ptrs.reserve(sf_frames.size());
+                for (auto& f : sf_frames) sf_frame_ptrs.push_back(&f);
+                std::unique_ptr<COMMON_LYJ::Projector> projector;
+                if (!sf_frame_ptrs.empty() && sf_frame_ptrs[0] != nullptr && sf_frame_ptrs[0]->cam != nullptr)
+                    projector = std::make_unique<COMMON_LYJ::Projector>(&mesh, sf_frame_ptrs[0]->cam.get(), 1);
+                if (projector && projector->valid())
+                {
+                    FASTSFM_LYJ::TextureMeshKeyframes::KeyframeSelectorOptions ko;
+                    ko.overlap_threshold = FASTSFM_LYJ::TextureMeshKeyframes::configuredOverlap(
+                        options.texture_mesh_keyframe_overlap);
+                    ko.max_refs = options.texture_mesh_keyframe_max_refs;
+                    FASTSFM_LYJ::TextureMeshKeyframes::KeyframeSelector selector(ko);
+                    selector.selectFrames(sf_frame_ptrs, *projector);
+                    std::vector<std::vector<bool>> filtered = processor.getPairs();
+                    FASTSFM_LYJ::TextureMeshKeyframes::filterPairsForKeyframes(sf_frame_ptrs, filtered);
+                    processor.setPairs(filtered);
+                }
+            }
             int count = 0;
             const auto &matrix = processor.getPairs();
             for (size_t i = 0; i < matrix.size(); ++i)
@@ -1256,11 +1283,33 @@ namespace FASTSFM_LYJ
                 for (auto &frame : frames)
                     texture_depth_caster.fill(frame);
             };
+            // Keyframe flags / reference groups were set by the KeyframeSelector
+            // in stage 2 (before pair generation).
+            FASTSFM_LYJ::TextureMeshKeyframes::Selection keyframe_selection =
+                FASTSFM_LYJ::TextureMeshKeyframes::buildSelectionFromKeyframes(frame_ptrs, match_ptrs);
+            if (keyframe_selection.key_frames.empty())
+            {
+                // Fallback when stage 2 did not run the selector (all keyframes).
+                for (SLAM_LYJ_Tex::FrameDataTex* f : frame_ptrs)
+                    if (f != nullptr) f->isKeyframe = true;
+                keyframe_selection = FASTSFM_LYJ::TextureMeshKeyframes::buildSelectionFromKeyframes(
+                    frame_ptrs, match_ptrs);
+            }
+            std::unique_ptr<COMMON_LYJ::Projector> keyframe_projector;
+            if (!keyframe_selection.key_frames.empty() && keyframe_selection.key_frames[0]->cam != nullptr)
+                keyframe_projector = std::make_unique<COMMON_LYJ::Projector>(
+                    &mesh, keyframe_selection.key_frames[0]->cam.get(), 1);
+            if (keyframe_projector && !keyframe_projector->valid())
+                keyframe_projector.reset();
             SLAM_LYJ_Tex::OptimizerTex::TextureMeshJointResult texture_result;
-            log("[texture-mesh-align] frames=" + std::to_string(frames.size()) +
-                " matches=" + std::to_string(matches.size()) + " mesh=" + mesh_path);
+            log("[texture-mesh-align] frames=" + std::to_string(frame_ptrs.size()) +
+                " matches=" + std::to_string(match_ptrs.size()) +
+                " keyframes=" + std::to_string(keyframe_selection.key_frames.size()) +
+                " keymatches=" + std::to_string(keyframe_selection.key_matches.size()) +
+                " mesh=" + mesh_path);
             if (!SLAM_LYJ_Tex::OptimizerTex::optimizeTextureMeshJoint(
-                    &mesh, frame_ptrs, match_ptrs, texture_options, &texture_result))
+                    &mesh, keyframe_selection.key_frames, keyframe_selection.key_matches,
+                    texture_options, &texture_result))
             {
                 result.message = "texture-mesh joint optimisation failed";
                 return result;
@@ -1268,6 +1317,29 @@ namespace FASTSFM_LYJ
             log("[texture-mesh-align] iterations=" + std::to_string(texture_result.iterations) +
                 " observations=" + std::to_string(texture_result.observation_count) +
                 " final_error=" + formatValue(texture_result.final_error, 4));
+            if (keyframe_selection.filtered)
+            {
+                // Re-generate the keyframe keypoint depth / face ids with the
+                // GPU projector (same path as the optimiser iterations), then
+                // the world-space face normals from the new face ids.
+                if (keyframe_projector)
+                {
+                    const std::vector<std::vector<uint32_t>> no_face_subset;
+                    SLAM_LYJ_Tex::ExtractorTex::generate3DInfoSparse(
+                        keyframe_projector.get(), keyframe_selection.key_frames, 1, no_face_subset);
+                }
+                FASTSFM_LYJ::TextureMeshKeyframes::refreshKeyframeNormals(frame_ptrs, mesh);
+                const FASTSFM_LYJ::TextureMeshKeyframes::PnpStats pnp =
+                    FASTSFM_LYJ::TextureMeshKeyframes::refineNonKeyframesByPnp(
+                        frame_ptrs, match_ptrs, 0);
+                log("[texture-mesh-keyframes] keyframes=" +
+                    std::to_string(keyframe_selection.key_frames.size()) + "/" +
+                    std::to_string(frame_ptrs.size()) + " pnp_groups=" + std::to_string(pnp.groups) +
+                    " pnp_solved=" + std::to_string(pnp.solved) +
+                    " pnp_failed=" + std::to_string(pnp.failed) +
+                    " pnp_correspondences=" + std::to_string(pnp.correspondences) +
+                    " pnp_mean_reproj_px=" + formatValue(pnp.mean_reprojection_error, 4));
+            }
 
             std::error_code ec;
             fs::create_directories(outputDir(), ec);

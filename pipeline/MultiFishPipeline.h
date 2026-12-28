@@ -28,6 +28,13 @@ namespace FASTSFM_LYJ
         // mesh instead of verifying matches and running the relative-pose
         // stages. Requires a mesh and initial poses (Tcws).
         bool texture_mesh_align = false;
+        // Keyframe strategy for texture_mesh_align: a capture (stereo pair) is a
+        // keyframe when the visible-face projection overlap with the last
+        // keyframe drops below this threshold.  Every non-keyframe capture gets
+        // up to texture_mesh_keyframe_max_refs reference keyframes (highest
+        // overlap); its PnP uses all of them.
+        double texture_mesh_keyframe_overlap = 0.88;
+        int texture_mesh_keyframe_max_refs = 3;
         // Optional mesh override; otherwise <dataset>/1.stl (or 1.obj) is used.
         std::string mesh_path;
         bool prior_only = false;

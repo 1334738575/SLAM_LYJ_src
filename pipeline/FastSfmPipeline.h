@@ -113,6 +113,12 @@ namespace FASTSFM_LYJ
         // requires a mesh and initial poses, skips match verification and the
         // relative-pose stages and stops after the joint optimisation.
         bool texture_mesh_align = false;
+        // Keyframe strategy for texture_mesh_align: a capture is a keyframe when
+        // its visible-face projection overlap with the last keyframe drops below
+        // this threshold; non-keyframes use the top max_refs overlapping
+        // keyframes as reference group for their PnP.
+        double texture_mesh_keyframe_overlap = 0.88;
+        int texture_mesh_keyframe_max_refs = 3;
         // Reuse the stage bins already present in output_dir (features.bin /
         // pairs.bin / matches.bin) instead of re-running feature extraction,
         // pair generation and matching.  Honoured in texture-mesh alignment

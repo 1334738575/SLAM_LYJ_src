@@ -12,6 +12,8 @@
 #include "IO/SimpleIO.h"
 #include "optimizerImp/optimizerTex.h"
 #include "pipeline/MeshKeypointDepth.h"
+#include "pipeline/TextureMeshKeyframes.h"
+#include "common/projector.h"
 #include "base/Triangler.h"
 
 #include <algorithm>
@@ -1408,6 +1410,11 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
     std::vector<MatchDataTex> matches;
     std::vector<MatchDataTexAbr*> match_ptrs;
     int prior_rotation_rejected = 0;
+    // Keyframe selection state (filled before pair generation, used again by
+    // the texture-mesh alignment block after matching).
+    std::vector<FrameDataTex*> keyframe_view_ptrs;
+    std::unique_ptr<COMMON_LYJ::Projector> keyframe_projector;
+    bool keyframes_selected = false;
     if (!config.colmap_matches_dir.empty())
     {
         matches.reserve(10000);
@@ -1559,8 +1566,42 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
     }
 
     std::vector<std::vector<bool>> pair_data;
+    // ---- keyframe selection by visible-face projection overlap ----
+    // Runs BEFORE pair generation: only keyframes take part in the joint
+    // optimisation, and pairs are generated only between keyframes or between
+    // a non-keyframe and (one of) its reference keyframes (its ref group).
+    keyframe_view_ptrs.reserve(frame_ptrs.size());
+    for (FrameDataTexAbr* frame : frame_ptrs)
+        keyframe_view_ptrs.push_back(static_cast<FrameDataTex*>(frame));
+    keyframes_selected = false;
+    if (config.texture_mesh_align)
+    {
+        if (!keyframe_view_ptrs.empty() && keyframe_view_ptrs[0] != nullptr &&
+            keyframe_view_ptrs[0]->cam != nullptr)
+            keyframe_projector = std::make_unique<COMMON_LYJ::Projector>(
+                &texture_mesh, keyframe_view_ptrs[0]->cam.get(), 1);
+        if (keyframe_projector && keyframe_projector->valid())
+        {
+            FASTSFM_LYJ::TextureMeshKeyframes::KeyframeSelectorOptions keyframe_options;
+            keyframe_options.overlap_threshold =
+                FASTSFM_LYJ::TextureMeshKeyframes::configuredOverlap(config.texture_mesh_keyframe_overlap);
+            keyframe_options.max_refs = config.texture_mesh_keyframe_max_refs;
+            FASTSFM_LYJ::TextureMeshKeyframes::KeyframeSelector selector(keyframe_options);
+            selector.selectFrames(keyframe_view_ptrs, *keyframe_projector);
+            keyframes_selected = true;
+        }
+        else
+        {
+            keyframe_projector.reset();
+            for (FrameDataTex* frame : keyframe_view_ptrs)
+                frame->isKeyframe = true;
+            std::cerr << "[texture-mesh-keyframes] GPU projector unavailable; falling back to all views\n";
+        }
+    }
     multiFishStageStarted(FASTSFM_LYJ::MultiFishStage::PairGeneration, "pair generation");
     if (!processor.generatPairsTex(frame_ptrs, pair_data)) return 1;
+    if (config.texture_mesh_align && keyframes_selected)
+        FASTSFM_LYJ::TextureMeshKeyframes::filterPairsForKeyframes(keyframe_view_ptrs, pair_data);
     multiFishStageFinished(FASTSFM_LYJ::MultiFishStage::PairGeneration, true, "pairs generated");
     multiFishStageStarted(FASTSFM_LYJ::MultiFishStage::Matching, "feature matching");
     for (size_t first = 0; first < pair_data.size(); ++first)
@@ -1706,10 +1747,17 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
             for (FrameDataTex* frame : texture_frames)
                 texture_depth_caster.fill(*frame);
         };
+        // Keyframe flags were set before pair generation (overlap selector);
+        // build the keyframe-only frame / match arrays from them here.
+        FASTSFM_LYJ::TextureMeshKeyframes::Selection keyframe_selection =
+            FASTSFM_LYJ::TextureMeshKeyframes::buildSelectionFromKeyframes(texture_frames, texture_matches);
         OptimizerTex::TextureMeshJointResult texture_result;
         std::cout << "[texture-mesh-align] frames=" << texture_frames.size()
-                  << " matches=" << texture_matches.size() << "\n";
-        if (!OptimizerTex::optimizeTextureMeshJoint(&texture_mesh, texture_frames, texture_matches,
+                  << " matches=" << texture_matches.size()
+                  << " keyframes=" << keyframe_selection.key_frames.size()
+                  << " keymatches=" << keyframe_selection.key_matches.size() << "\n";
+        if (!OptimizerTex::optimizeTextureMeshJoint(&texture_mesh, keyframe_selection.key_frames,
+                                                    keyframe_selection.key_matches,
                                                     texture_options, &texture_result))
         {
             std::cerr << "[texture-mesh-align] optimisation failed\n";
@@ -1720,6 +1768,26 @@ int FASTSFM_LYJ::runMultiFish(const MultiFishOptions& config, const MultiFishCal
         std::cout << "[texture-mesh-align] iterations=" << texture_result.iterations
                   << " observations=" << texture_result.observation_count
                   << " final_error=" << texture_result.final_error << "\n";
+        if (keyframe_selection.filtered)
+        {
+            // Re-generate the keyframe keypoint depth / face ids with the GPU
+            // projector (same path / convention as the optimiser iterations),
+            // then the world-space face normals from the new face ids.
+            {
+                const std::vector<std::vector<uint32_t>> no_face_subset;
+                SLAM_LYJ_Tex::ExtractorTex::generate3DInfoSparse(
+                    keyframe_projector.get(), keyframe_selection.key_frames, 1, no_face_subset);
+            }
+            FASTSFM_LYJ::TextureMeshKeyframes::refreshKeyframeNormals(texture_frames, texture_mesh);
+            const FASTSFM_LYJ::TextureMeshKeyframes::PnpStats pnp =
+                FASTSFM_LYJ::TextureMeshKeyframes::refineNonKeyframesByPnp(
+                    texture_frames, texture_matches, 0);
+            std::cout << "[texture-mesh-keyframes] keyframes=" << keyframe_selection.key_frames.size()
+                      << "/" << texture_frames.size() << " pnp_groups=" << pnp.groups
+                      << " pnp_solved=" << pnp.solved << " pnp_failed=" << pnp.failed
+                      << " pnp_correspondences=" << pnp.correspondences
+                      << " pnp_mean_reproj_px=" << pnp.mean_reprojection_error << "\n";
+        }
         if (!FASTSFM_LYJ::writePoseBin((output / "poses_texture_mesh.bin").string(),
                                        makePoseRecords(frames)))
             std::cerr << "[texture-mesh-align] failed to write poses_texture_mesh.bin\n";
